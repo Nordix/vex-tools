@@ -9,7 +9,6 @@ It only emits the `fixed` status. It does not produce `not_affected`, `affected`
 
 - `bash` 4 or later, `git`, `jq`, `gh` (GitHub CLI) and `date` (coreutils)
 - `gh` authenticated: set `GH_TOKEN`, or run `gh auth login`
-- A full clone with tags. In GitHub Actions use `actions/checkout` with `fetch-depth: 0`
 
 ## Prerequisites
 
@@ -81,7 +80,5 @@ If no CVE references are found, no VEX file is written.
 
 ## GitHub Actions
 
-`generate-vex.yml` runs when a release is published, and can be started manually (`workflow_dispatch`). For a release it uploads `combined.csaf.json` as a release asset; for a manual run it uploads the output directory as a workflow artifact. It expects the script at `.github/scripts/git-csaf-vex-gen-ci.sh` in the repo it runs in.
-
-Token permissions: `contents: write` to upload release assets (`contents: read` is enough if you only generate the file), and `pull-requests: read` for private repositories so the PR scan can list pull requests.
+[this will be setup for use as a GitHub action / action.yml]
 
