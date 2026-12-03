@@ -1,0 +1,85 @@
+name: Generate CSAF VEX
+description: Generate CSAF VEX documents from fork git history (commits, merged PRs, releases)
+
+inputs:
+  release-tag:
+    description: Fork release tag (e.g. camel-3.14.10-est-1). Also the upper bound of the scan.
+    required: false
+    default: ''
+  since-ref:
+    description: Tag or commit to scan from (overrides base-tag auto-detection)
+    required: false
+    default: ''
+  upstream-url:
+    description: Upstream repo URL for fetching the base tag (auto-detected if empty)
+    required: false
+    default: ''
+  product-purl:
+    description: PURL for the product (auto-detected if empty)
+    required: false
+    default: ''
+  repo-path:
+    description: Path to the git repository
+    required: false
+    default: '.'
+  output-dir:
+    description: Directory to write VEX files to
+    required: false
+    default: vex-output
+  per-cve:
+    description: Also emit one VEX file per CVE ('true' or 'false')
+    required: false
+    default: 'false'
+  github-token:
+    description: Token for the gh CLI (needs contents:read and pull-requests:read)
+    required: false
+    default: ${{ github.token }}
+
+outputs:
+  vex-file:
+    description: Path to combined.csaf.json (empty if no CVEs were found)
+    value: ${{ steps.run.outputs.vex-file }}
+  cve-count:
+    description: Number of CVEs in the VEX (empty if no CVEs were found)
+    value: ${{ steps.run.outputs.cve-count }}
+
+runs:
+  using: composite
+  steps:
+    - id: run
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.github-token }}
+        RELEASE_TAG: ${{ inputs.release-tag }}
+        SINCE_REF: ${{ inputs.since-ref }}
+        UPSTREAM_URL: ${{ inputs.upstream-url }}
+        PRODUCT_PURL: ${{ inputs.product-purl }}
+        REPO_PATH: ${{ inputs.repo-path }}
+        OUTPUT_DIR: ${{ inputs.output-dir }}
+        PER_CVE: ${{ inputs.per-cve }}
+      run: |
+        # The script cd's into REPO_PATH, so a relative output dir would land inside
+        # the target repo. Anchor it to the workspace first.
+        case "$OUTPUT_DIR" in /*) ;; *) OUTPUT_DIR="$PWD/$OUTPUT_DIR" ;; esac
+
+        # Clear output from any earlier run so a no-CVE run can't report a stale file.
+        rm -f "$OUTPUT_DIR/combined.csaf.json" "$OUTPUT_DIR"/CVE-*.csaf.json
+
+        # Inputs arrive via env, never interpolated into this script text.
+        args=("$REPO_PATH")
+        if [ -n "$PRODUCT_PURL" ];  then args+=("$PRODUCT_PURL"); fi
+        args+=(--output-dir "$OUTPUT_DIR")
+        if [ -n "$RELEASE_TAG" ];   then args+=(--release-tag "$RELEASE_TAG"); fi
+        if [ -n "$SINCE_REF" ];     then args+=(--since-ref "$SINCE_REF"); fi
+        if [ -n "$UPSTREAM_URL" ];  then args+=(--upstream-url "$UPSTREAM_URL"); fi
+        if [ "$PER_CVE" = "true" ]; then args+=(--per-cve); fi
+
+        # A non-zero exit (auth failure, missing permission, API error) fails the step.
+        bash "$GITHUB_ACTION_PATH/git-csaf-vex-gen-ci.sh" "${args[@]}"
+
+        # The script exits 0 without writing a file when no CVEs are found.
+        out="$OUTPUT_DIR/combined.csaf.json"
+        if [ -f "$out" ]; then
+          echo "vex-file=$out" >> "$GITHUB_OUTPUT"
+          echo "cve-count=$(jq '.vulnerabilities | length' "$out")" >> "$GITHUB_OUTPUT"
+        fi
