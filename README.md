@@ -4,7 +4,6 @@ VEX (Vulnerability Exploitability eXchange) is a standardised way for a supplier
 
 It only emits the `fixed` status. It does not produce `not_affected`, `affected` or `under_investigation` statements.
 
-
 ## Requirements
 
 - `bash` 4 or later, `git`, `jq`, `gh` (GitHub CLI) and `date` (coreutils)
@@ -21,14 +20,13 @@ For the VEX to be complete and accurate:
 
 ## Usage
 
-Run it against a clone of the fork, with the release tag checked out so the scanned history matches the release:
+Run it against a clone of the fork, with all history and tags. The scan stops at the release tag, so it doesn't matter which commit is checked out:
 
 ```bash
 # VEX for a specific release
-git checkout camel-3.14.10-est-1
 ./git-csaf-vex-gen-ci.sh . --release-tag camel-3.14.10-est-1
 
-# Latest release tag in the repo (auto-detected), plus one file per CVE
+# Latest <upstream tag>-est-<number> tag in the repo (auto-detected), one file per CVE
 ./git-csaf-vex-gen-ci.sh . --per-cve
 
 # Upstream repo cannot be detected from GitHub: give it explicitly
@@ -80,5 +78,46 @@ If no CVE references are found, no VEX file is written.
 
 ## GitHub Actions
 
-[this will be setup for use as a GitHub action / action.yml]
+This repository is also a composite GitHub Action. It runs the `git-csaf-vex-gen-ci.sh` bundled in this repository, at the version you reference, so a repository that uses the action doesn't need its own copy of the script.
+
+  ```yaml
+  permissions:
+    contents: read
+  
+  jobs:
+    vex:
+      runs-on: ubuntu-latest
+      steps:
+        - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+          with:
+            fetch-depth: 0     # full history and tags are required
+  
+        - name: Generate CSAF VEX
+          id: vex
+          uses: Nordix/vex-tools@5feece152b0ba265887f7ad2bdb600613be83370
+          with:
+            # relies on a "Determine release tag" step (id: tag) and on the upstream_url
+            # input, both defined elsewhere in the workflow
+            release-tag: ${{ steps.tag.outputs.release_tag }}
+            upstream-url: ${{ github.event.inputs.upstream_url }}
+            per-cve: 'true'
+  ```
+
+Pin to a release tag, or to a full commit SHA for the strictest pinning. Avoid `@main`.
+
+| Input | Default | Description |
+|---|---|---|
+| `release-tag`     | latest `-est-<number>` tag | Fork release tag. Also the upper bound of the scan. |
+| `since-ref`     | | Tag or commit to scan from. Overrides the derived base tag. |
+| `upstream-url`     | | Upstream repo URL for fetching the base tag. |
+| `product-purl`     | | PURL for the product. |
+| `repo-path`     | `.` | Folder of the repository to scan. |
+| `output-dir`     | `vex-output` | Where to write the VEX files. |
+| `per-cve`     | `false` | `'true'` also writes one file per CVE. |
+| `github-token`     | `${{ github.token }}` | Token for `gh`. Needs `contents: read` and `pull-requests: read`. |
+
+Outputs: `vex-file` (path to `combined.csaf.json`) and `cve-count`. Both are empty when no CVEs are found.
+
+- Errors such as an invalid tag, an unreachable base tag or a bad token fail the step.
+- Finding no CVEs does not fail it. No files are written, so check `vex-file` before using the result.
 
