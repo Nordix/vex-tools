@@ -14,6 +14,7 @@ on:
 
 permissions:
   contents: write
+  pull-requests: read
 
 jobs:
   generate-vex:
@@ -32,25 +33,17 @@ jobs:
           fi
 
       - name: Checkout repository (full history)
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
 
       - name: Generate CSAF VEX
-        run: |
-          ARGS=(. --output-dir vex-output --per-cve)
-
-          TAG="${{ steps.tag.outputs.release_tag }}"
-          if [ -n "$TAG" ]; then
-            ARGS+=(--release-tag "$TAG")
-          fi
-
-          if [ -n "${{ github.event.inputs.upstream_url }}" ]; then
-            ARGS+=(--upstream-url "${{ github.event.inputs.upstream_url }}")
-          fi
-
-          chmod +x .github/scripts/git-csaf-vex-gen-ci.sh
-          .github/scripts/git-csaf-vex-gen-ci.sh "${ARGS[@]}"
+        id: vex
+        uses: Nordix/vex-tools@5feece152b0ba265887f7ad2bdb600613be83370 # v1.0.0
+        with:
+          release-tag: ${{ steps.tag.outputs.release_tag }}
+          upstream-url: ${{ github.event.inputs.upstream_url }}
+          per-cve: 'true'
 
       - name: Upload VEX as release assets
         if: github.event_name == 'release'
@@ -65,7 +58,7 @@ jobs:
 
       - name: Upload VEX as workflow artifacts
         if: github.event_name == 'workflow_dispatch'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: vex-documents
           path: vex-output/
