@@ -454,7 +454,7 @@ else
     REG_IDS=()
     if [ "${#MAPPED_DIRS[@]}" -gt 0 ]; then
       for dir in "${MAPPED_DIRS[@]}"; do register_dir "$dir" || exit 1; done
-      how="changed modules: ${MAPPED_DIRS[*]}"
+      how="changed modules: ${MAPPED_DIRS[*]}${MAP_NOTE:+; $MAP_NOTE}"
     elif [ "${#FALLBACK_DIRS[@]}" -gt 0 ]; then
       for dir in "${FALLBACK_DIRS[@]}"; do register_dir "$dir" || exit 1; done
       how="fallback ${FALLBACK_DIRS[*]} (${MAP_NOTE})"

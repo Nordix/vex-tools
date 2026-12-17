@@ -438,32 +438,215 @@ commit_files() {
   fi
 }
 
+# ─── Parent pom changes -> child modules ───────────────────────────────────
+# A dependency bump in a parent pom (e.g. <jackson.version> in the root pom)
+# only reaches the child modules that use that dependency. These functions find
+# the dependencies a commit changed in a parent pom and the jar modules below it
+# that declare them.
+
+declare -A POM_DIRECT=()   # pom path -> its direct <dependency> entries at TREE_REF
+PROPAGATED_DIRS=()         # result of propagate_pom_change
+PROPAGATE_NOTE=""          # what propagate_pom_change found changed
+
+# Line-based scan of the pom on stdin. Prints tab-separated records:
+#   D <start> <end> <managed|direct> <groupId> <artifactId> <version> <type> <scope>
+#       one per <dependency> (plugin dependencies are skipped)
+#   P <line> <name> <value>
+#       one per property in a <properties> block
+pom_entries() {
+  awk '
+  function val(tag) {
+    if (match($0, "<" tag ">[^<]*</" tag ">")) return substr($0, RSTART + length(tag) + 2, RLENGTH - 2 * length(tag) - 5)
+    return ""
+  }
+  {
+    gsub(/<!--.*-->/, "")
+    if (incomment) { if (!index($0, "-->")) next; incomment = 0; sub(/^.*-->/, "") }
+    if (index($0, "<!--")) { incomment = 1; sub(/<!--.*$/, "") }
+
+    if ($0 ~ /<dependencyManagement>/) dm++
+    if ($0 ~ /<plugin>/) plug++
+    if ($0 ~ /<properties>/) props = 1
+    if ($0 ~ /<\/properties>/) props = 0
+    if (props && match($0, /<[A-Za-z0-9_.-]+>/)) {
+      name = substr($0, RSTART + 1, RLENGTH - 2)
+      if (name != "properties") print "P\t" NR "\t" name "\t" val(name)
+    }
+    if (!plug && $0 ~ /<dependency>/) { dep = 1; start = NR; g = a = v = t = s = ""; excl = 0 }
+    if (dep) {
+      if ($0 ~ /<exclusions>/) excl = 1
+      if (!excl) {
+        if ((x = val("groupId")) != "") g = x
+        if ((x = val("artifactId")) != "") a = x
+        if ((x = val("version")) != "") v = x
+        if ((x = val("type")) != "") t = x
+        if ((x = val("scope")) != "") s = x
+      }
+      if ($0 ~ /<\/exclusions>/) excl = 0
+      if ($0 ~ /<\/dependency>/) {
+        print "D\t" start "\t" NR "\t" (dm ? "managed" : "direct") "\t" g "\t" a "\t" v "\t" t "\t" s
+        dep = 0
+      }
+    }
+    if ($0 ~ /<\/plugin>/) plug--
+    if ($0 ~ /<\/dependencyManagement>/) dm--
+  }'
+}
+
+# Line numbers (in the new version of file $2) that commit $1 changed. For a
+# merge this is everything the merge brought in relative to its first parent.
+changed_lines() {
+  local sha="$1" file="$2" parent
+  parent=$(git rev-parse -q --verify "${sha}^1") || return 0
+  git diff -U0 "$parent" "$sha" -- "$file" | awk '
+    /^@@/ {
+      split($3, a, ","); s = substr(a[1], 2); n = (a[2] == "") ? 1 : a[2]
+      if (n == 0) print s; else for (i = 0; i < n; i++) print s + i
+    }'
+}
+
+# What commit $1 changed in pom $2, as seen in that commit. Prints
+#   dep <TAB> groupId <TAB> artifactId   for each changed dependency; artifactId
+#                                        is "*" for a BOM import (it manages the
+#                                        whole group and its subgroups)
+#   prop <TAB> name                      for each changed property
+# A dependency counts as changed if one of its lines changed, or its version
+# uses a changed property (directly, or through up to 3 levels of properties).
+changed_pom_coords() {
+  local sha="$1" file="$2" entries lines
+  entries=$(git show "${sha}:${file}" 2>/dev/null | pom_entries)
+  lines=$(changed_lines "$sha" "$file" | tr '\n' ' ')
+  [ -n "$entries" ] && [ -n "${lines// /}" ] || return 0
+  LINES="$lines" awk -F'\t' '
+    BEGIN { n = split(ENVIRON["LINES"], l, " "); for (i = 1; i <= n; i++) ch[l[i]] = 1 }
+    { rec[NR] = $0 }
+    $1 == "P" && ($2 in ch) { prop[$3] = 1 }
+    $1 == "D" { for (i = $2; i <= $3; i++) if (i in ch) { hit[NR] = 1; break } }
+    END {
+      for (k = 0; k < 3; k++)
+        for (r in rec) {
+          split(rec[r], f, "\t")
+          if (f[1] == "P" && !(f[3] in prop))
+            for (p in prop) if (index(f[4], "${" p "}")) { prop[f[3]] = 1; break }
+        }
+      for (r in rec) {
+        split(rec[r], f, "\t")
+        if (f[1] != "D") continue
+        sel = (r in hit)
+        if (!sel) for (p in prop) if (index(f[7], "${" p "}")) { sel = 1; break }
+        if (!sel || f[5] == "" || f[6] == "") continue
+        print "dep\t" f[5] "\t" ((f[8] == "pom" && f[9] == "import") ? "*" : f[6])
+      }
+      for (p in prop) print "prop\t" p
+    }' <<< "$entries" | sort -u
+}
+
+# Caches the direct <dependency> entries of pom $1 at TREE_REF in POM_DIRECT
+load_pom_direct() {
+  [ -z "${POM_DIRECT[$1]+x}" ] || return 0
+  POM_DIRECT[$1]=$(git_file "$1" | pom_entries | awk -F'\t' '$1 == "D" && $4 == "direct"')
+}
+
+# True if the dependency entries on stdin use one of the coordinates in $1
+# (changed_pom_coords output): a matching dependency without its own version
+# (so the parent's managed version applies), or any dependency whose version
+# uses a changed property.
+deps_use_coords() {
+  COORDS="$1" awk -F'\t' '
+    BEGIN {
+      n = split(ENVIRON["COORDS"], L, "\n")
+      for (i = 1; i <= n; i++) {
+        split(L[i], c, "\t")
+        if (c[1] == "prop") prop[c[2]] = 1
+        else if (c[1] == "dep") { grp[++m] = c[2]; art[m] = c[3] }
+      }
+    }
+    $1 == "D" {
+      for (p in prop) if (index($7, "${" p "}")) { used = 1; exit }
+      if ($7 != "") next
+      for (i = 1; i <= m; i++)
+        if ((art[i] == "*" && ($5 == grp[i] || index($5, grp[i] ".") == 1)) \
+            || ($5 == grp[i] && $6 == art[i])) { used = 1; exit }
+    }
+    END { exit !used }'
+}
+
+# Propagates commit $1's change to parent pom $2 to the jar modules below it
+# that use what changed. Dependencies a module inherits from the <dependencies>
+# of its parent poms count as its own. Sets PROPAGATED_DIRS and PROPAGATE_NOTE;
+# fails if nothing could be propagated (e.g. a plugin or build config change).
+propagate_pom_change() {
+  local sha="$1" file="$2" agg coords m d pom deps
+  PROPAGATED_DIRS=(); PROPAGATE_NOTE=""
+  agg=$(module_dir_for "$file")
+  coords=$(changed_pom_coords "$sha" "$file")
+  if [ -z "$coords" ]; then PROPAGATE_NOTE="no dependency or property change"; return 1; fi
+  PROPAGATE_NOTE=$(awk -F'\t' '$1 == "dep" { printf "%s%s:%s", sep, $2, $3; sep = ", " }' <<< "$coords")
+  [ -n "$PROPAGATE_NOTE" ] \
+    || PROPAGATE_NOTE=$(awk -F'\t' '$1 == "prop" { printf "%s${%s}", sep, $2; sep = ", " }' <<< "$coords")
+
+  for m in "${!MODULE_DIRS[@]}"; do
+    [ "$agg" = . ] || [[ "$m" == "$agg"/* ]] || continue
+    git_has "$m/pom.xml" || continue
+    module_is_aggregator "$m" && continue
+    # The module's own pom, then each parent pom up to the repo root
+    deps=""; d="$m"
+    while :; do
+      pom="pom.xml"; [ "$d" = . ] || pom="$d/pom.xml"
+      if git_has "$pom"; then load_pom_direct "$pom"; deps+="${POM_DIRECT[$pom]}"$'\n'; fi
+      [ "$d" != . ] || break
+      d=$(module_dir_for "$d")
+    done
+    if deps_use_coords "$coords" <<< "$deps"; then PROPAGATED_DIRS+=("$m"); fi
+  done
+
+  if [ "${#PROPAGATED_DIRS[@]}" -eq 0 ]; then PROPAGATE_NOTE="$PROPAGATE_NOTE, used by no module"; return 1; fi
+  mapfile -t PROPAGATED_DIRS < <(printf '%s\n' "${PROPAGATED_DIRS[@]}" | sort)
+}
+
+# ─── Mapping ───────────────────────────────────────────────────────────────
+
 # Maps the files changed by commits "$@" to the modules that ship them.
-# Sets MAPPED_DIRS (empty if no module could be identified) and MAP_NOTE (why).
-# Test, doc and CI files are ignored. A build file changed in an aggregator
-# (e.g. a dependency bump in the root pom) affects every module, so it does not
-# identify one.
+# Sets MAPPED_DIRS (empty if no module could be identified) and MAP_NOTE (how,
+# or why not). Test, doc and CI files are ignored. A pom change in an
+# aggregator is propagated to the child modules that use the changed
+# dependency; other build-wide changes don't identify a module.
 map_commits_to_modules() {
-  local sha f dir files build_wide=""
-  local -A seen=()
+  local sha f dir files build_wide="" via=""
+  local -A seen=() noted=()
   MAPPED_DIRS=(); MAP_NOTE=""
 
-  files=$(for sha in "$@"; do commit_files "$sha"; done | sort -u)
-  while IFS= read -r f; do
-    [ -n "$f" ] || continue
-    [[ "$f" =~ $SKIP_FILE_RE ]] && continue
-    dir=$(module_dir_for "$f")
-    if module_is_aggregator "$dir"; then
-      if [[ "$f" =~ $BUILD_FILE_RE ]]; then build_wide="${build_wide:+$build_wide, }$f"; fi
-      continue
-    fi
-    if [ -z "${seen[$dir]:-}" ]; then seen[$dir]=1; MAPPED_DIRS+=("$dir"); fi
-  done <<< "$files"
+  for sha in "$@"; do
+    files=$(commit_files "$sha")
+    while IFS= read -r f; do
+      [ -n "$f" ] || continue
+      [[ "$f" =~ $SKIP_FILE_RE ]] && continue
+      dir=$(module_dir_for "$f")
+      if module_is_aggregator "$dir"; then
+        [[ "$f" =~ $BUILD_FILE_RE ]] || continue
+        if [[ "$f" == pom.xml || "$f" == */pom.xml ]] && propagate_pom_change "$sha" "$f"; then
+          [ -n "${noted[$f]:-}" ] || via="${via:+$via; }propagated from $f ($PROPAGATE_NOTE)"
+          noted[$f]=1
+          for dir in "${PROPAGATED_DIRS[@]}"; do
+            if [ -z "${seen[$dir]:-}" ]; then seen[$dir]=1; MAPPED_DIRS+=("$dir"); fi
+          done
+        else
+          if [ -n "$PROPAGATE_NOTE" ] && [[ "$f" == *pom.xml ]]; then
+            [[ "$build_wide" == *"$f ("* ]] || build_wide="${build_wide:+$build_wide, }$f ($PROPAGATE_NOTE)"
+          elif [[ "$build_wide" != *"$f"* ]]; then
+            build_wide="${build_wide:+$build_wide, }$f"
+          fi
+        fi
+        continue
+      fi
+      if [ -z "${seen[$dir]:-}" ]; then seen[$dir]=1; MAPPED_DIRS+=("$dir"); fi
+    done <<< "$files"
+  done
 
-  if [ "${#MAPPED_DIRS[@]}" -eq 0 ]; then
-    if [ "$#" -eq 0 ]; then MAP_NOTE="no fix commit (only mentioned in release notes)"
-    elif [ -n "$build_wide" ]; then MAP_NOTE="only build-wide changes: $build_wide"
-    else MAP_NOTE="fix commits change no shipped files"
-    fi
+  if [ "${#MAPPED_DIRS[@]}" -gt 0 ]; then
+    MAP_NOTE="$via"
+  elif [ "$#" -eq 0 ]; then MAP_NOTE="no fix commit (only mentioned in release notes)"
+  elif [ -n "$build_wide" ]; then MAP_NOTE="only build-wide changes: $build_wide"
+  else MAP_NOTE="fix commits change no shipped files"
   fi
 }

@@ -81,15 +81,22 @@ Multi-module repos ship several artifacts, and a fix usually lands in only some 
 2. Each changed file is mapped to the nearest directory above it with a build file (`pom.xml`, `build.gradle[.kts]`, `<dir>.gradle`, `go.mod`, `Cargo.toml`, `package.json`, `pyproject.toml`, `setup.cfg`/`setup.py`, or a Gradle `include`).
 3. Test, doc and CI files (`src/test/`, `testdata/`, `docs/`, `.github/`, `*_test.go`, `*.md`, ...) are ignored.
 4. Files in an aggregator are skipped. An aggregator is a root `pom.xml` with `<packaging>pom</packaging>`, a multi-project Gradle root, a Cargo workspace root or an npm workspaces root; scanners never report these.
+5. A change to a parent `pom.xml` is passed down to the child modules that use it:
+   - The script finds the dependencies the commit changed: edited `<dependency>` entries, and entries whose `<version>` uses a changed property. It follows `${...}` chains, and a changed BOM import (`<type>pom</type>`, `<scope>import</scope>`) covers its whole groupId and subgroups.
+   - A child module gets the CVE if it, or a parent pom between it and the changed one, declares one of those dependencies without pinning its own version, or with a version that uses a changed property.
 
-A CVE ends up with no module when its fix only touches build-wide files, such as a dependency bump in the parent pom, or when it is only named in release notes. Those CVEs get the `--fallback-path` modules, or the repo root if the root is itself a shipped module (a single-module project). Otherwise the run fails and lists the CVEs, rather than guess.
+   For example, Hazelcast's Jackson bump changes `<jackson.version>`, which versions the `jackson-bom` import. So the CVEs go to the 13 jar modules that declare `com.fasterxml.jackson.*` dependencies, and not to the other 20 or so.
+
+Only direct dependencies declared in the poms are considered; a module that only gets a library transitively is not marked. Plugin and build-config changes are not propagated.
+
+A CVE ends up with no module when its fix only touches build-wide files that can't be propagated (for example a plugin version, a Gradle file, or a dependency no module declares), or when it is only named in release notes. Those CVEs get the `--fallback-path` modules, or the repo root if the root is itself a shipped module (a single-module project). Otherwise the run fails and lists the CVEs, rather than guess.
 
 `--product-path` and `--product-purl` turn detection off: every CVE is marked fixed in exactly those products.
 
 ```bash
 # Maven multi-module. Code fixes map to their modules; the Jackson bump in the
-# parent pom is build-wide, so those CVEs fall back to the core jar.
-./git-csaf-vex-gen-ci.sh . --release-tag v5.2.5-est-1 --fallback-path hazelcast
+# parent pom is propagated to the modules that use Jackson.
+./git-csaf-vex-gen-ci.sh . --release-tag v5.2.5-est-1
 
 # Gradle multi-project: each backport maps to the spring-* modules it changed
 ./git-csaf-vex-gen-ci.sh . --release-tag v5.3.39-est-1
