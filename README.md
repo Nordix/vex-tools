@@ -92,7 +92,11 @@ Multi-module repos ship several artifacts, and a fix usually lands in only some 
 
 Modules with their own code that depend on a fixed module are not added: the fixed module is still reported as a separate package, so its VEX entry covers them.
 
-For library bumps, only direct dependencies declared in the poms are considered. A module that gets the library transitively through a third-party dependency is not marked; for example, Camel's `camel-spring-batch` gets Spring through `spring-batch-core`. Plugin and build-config changes, and poms no module inherits from (such as a published BOM), are not propagated.
+7. When a parent pom bump moves a dependency to a fork build (a version containing `-est-<number>`, e.g. Spring `5.3.39-est-2`), the dependency itself is added as a fixed product: `pkg:maven/org.springframework/spring-core@5.3.39-est-2`. Scanners report it as its own package wherever it sits in the tree, including under third-party libraries such as `spring-batch-core`, so this covers every path to it. Bumps to upstream releases (e.g. Jackson `2.23.0`) are not added: scanners already know those versions are fixed.
+
+   This says the fork build is fixed everywhere, not only inside this project. It relies on the commit that names the CVE being the one that moved to that build. BOM imports are skipped, because the artifacts they manage aren't listed in the pom.
+
+For library bumps, only direct dependencies declared in the poms are considered when choosing modules. A module that gets the library transitively through a third-party dependency is not marked; for example, Camel's `camel-spring-batch` gets Spring through `spring-batch-core`. Plugin and build-config changes, and poms no module inherits from (such as a published BOM), are not propagated.
 
 A CVE ends up with no module when its fix only touches build-wide files that can't be propagated (for example a plugin version, a Gradle file, or a dependency no module declares), or when it is only named in release notes. Those CVEs get the `--fallback-path` modules, or the repo root if the root is itself a shipped module (a single-module project). Otherwise the run fails and lists the CVEs, rather than guess.
 
@@ -116,7 +120,14 @@ A CVE ends up with no module when its fix only touches build-wide files that can
 
 The run prints `CVE -> product IDs (reason)` for every CVE. Check it before publishing.
 
-Check the result before publishing. Scan something that depends on the release with and without the VEX (`trivy ... --vex combined.csaf.json --show-suppressed`), and confirm the CVEs move to suppressed.
+Check the result before publishing. Scan something that depends on the release with and without the VEX, and confirm the CVEs move to suppressed:
+
+```bash
+trivy fs . --vex combined.csaf.json --show-suppressed
+grype dir:. --vex combined.csaf.json --by-cve
+```
+
+Grype needs `--by-cve`. Without it Grype reports many findings under their GHSA ID, and its CSAF support only matches a VEX statement on the CVE ID, so nothing is suppressed. CSAF only allows CVE IDs, so this can't be fixed in the VEX.
 
 The run prints each CVE it finds together with where it came from (a commit, a PR number or a release tag), and a total. Compare that against what you expect for the release before publishing the VEX.
 

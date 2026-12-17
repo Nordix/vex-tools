@@ -659,6 +659,53 @@ propagate_pom_change() {
 
   if [ "${#PROPAGATED_DIRS[@]}" -eq 0 ]; then PROPAGATE_NOTE="$PROPAGATE_NOTE, used by no module"; return 1; fi
   mapfile -t PROPAGATED_DIRS < <(printf '%s\n' "${PROPAGATED_DIRS[@]}" | sort)
+  fork_dep_purls "$file" "$coords"
+}
+
+# ─── Fork dependency purls ─────────────────────────────────────────────────
+# When a parent pom bump moves a dependency to a fork build (e.g. Spring
+# 5.3.39-est-2), scanners report that dependency as a package of its own,
+# reached through in-repo and third-party modules alike. Naming the dependency
+# itself as a fixed product covers every path to it. Only fork versions count:
+# an upstream release (e.g. Jackson 2.23.0) is already known to scanners as
+# fixed, so a VEX entry adds nothing.
+
+readonly FORK_VERSION_RE='-est-[0-9]+'
+PROPAGATED_PURLS=()   # set by propagate_pom_change via fork_dep_purls
+
+# Version of dependency $2:$3 as managed or declared in pom $1 at TREE_REF,
+# with ${...} resolved from the pom's own properties (up to 5 levels) and
+# ${project.version}. Prints nothing if absent or unresolved.
+pom_dep_version() {
+  local file="$1" g="$2" a="$3" own_version
+  own_version=$(git_file "$file" | pom_coords | cut -f3)
+  git_file "$file" | pom_entries | G="$g" A="$a" PV="$own_version" awk -F'\t' '
+    $1 == "P" { prop[$3] = $4 }
+    $1 == "D" && $5 == ENVIRON["G"] && $6 == ENVIRON["A"] && $7 != "" && v == "" { v = $7 }
+    END {
+      prop["project.version"] = ENVIRON["PV"]; prop["pom.version"] = ENVIRON["PV"]
+      for (i = 0; i < 5 && match(v, /\$\{[^}]+\}/); i++) {
+        k = substr(v, RSTART + 2, RLENGTH - 3)
+        if (!(k in prop) || prop[k] == "") exit
+        v = substr(v, 1, RSTART - 1) prop[k] substr(v, RSTART + RLENGTH)
+      }
+      if (v != "" && v !~ /\$\{/) print v
+    }'
+}
+
+# Sets PROPAGATED_PURLS to the purls of the dependencies in $2
+# (changed_pom_coords output for pom $1) whose version at the release tag is a
+# fork build. BOM imports ("*") are skipped: the artifacts they manage aren't
+# listed in the pom.
+fork_dep_purls() {
+  local file="$1" coords="$2" kind g a v
+  PROPAGATED_PURLS=()
+  while IFS=$'\t' read -r kind g a; do
+    [ "$kind" = dep ] && [ "$a" != "*" ] || continue
+    v=$(pom_dep_version "$file" "$g" "$a")
+    [[ "$v" =~ $FORK_VERSION_RE ]] || continue
+    PROPAGATED_PURLS+=("pkg:maven/${g}/${a}@${v}")
+  done <<< "$coords"
 }
 
 # ─── In-repo module dependencies ───────────────────────────────────────────
@@ -744,15 +791,16 @@ add_reexporting_modules() {
 # ─── Mapping ───────────────────────────────────────────────────────────────
 
 # Maps the files changed by commits "$@" to the modules that ship them.
-# Sets MAPPED_DIRS (empty if no module could be identified) and MAP_NOTE (how,
-# or why not). Test, doc and CI files are ignored. A pom change in an
+# Sets MAPPED_DIRS (empty if no module could be identified), DEP_PURLS (fork
+# dependency builds a parent pom bump moved to, see fork_dep_purls) and
+# MAP_NOTE (how, or why not). Test, doc and CI files are ignored. A pom change in an
 # aggregator is propagated to the child modules that use the changed
 # dependency; other build-wide changes don't identify a module. Jar modules
 # with no code of their own that depend on a mapped module are added too.
 map_commits_to_modules() {
-  local sha f dir files build_wide="" via=""
-  local -A seen=() noted=()
-  MAPPED_DIRS=(); MAP_NOTE=""
+  local sha f dir files p build_wide="" via=""
+  local -A seen=() noted=() seen_purl=()
+  MAPPED_DIRS=(); DEP_PURLS=(); MAP_NOTE=""
 
   for sha in "$@"; do
     files=$(commit_files "$sha")
@@ -767,6 +815,9 @@ map_commits_to_modules() {
           noted[$f]=1
           for dir in "${PROPAGATED_DIRS[@]}"; do
             if [ -z "${seen[$dir]:-}" ]; then seen[$dir]=1; MAPPED_DIRS+=("$dir"); fi
+          done
+          for p in ${PROPAGATED_PURLS[@]+"${PROPAGATED_PURLS[@]}"}; do
+            if [ -z "${seen_purl[$p]:-}" ]; then seen_purl[$p]=1; DEP_PURLS+=("$p"); fi
           done
         else
           if [ -n "$PROPAGATE_NOTE" ] && [[ "$f" == *pom.xml ]]; then

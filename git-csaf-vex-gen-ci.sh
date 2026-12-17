@@ -454,7 +454,9 @@ else
     REG_IDS=()
     if [ "${#MAPPED_DIRS[@]}" -gt 0 ]; then
       for dir in "${MAPPED_DIRS[@]}"; do register_dir "$dir" || exit 1; done
+      for p in ${DEP_PURLS[@]+"${DEP_PURLS[@]}"}; do register_purl "$p" || exit 1; done
       how="changed modules: ${MAPPED_DIRS[*]}${MAP_NOTE:+; $MAP_NOTE}"
+      [ "${#DEP_PURLS[@]}" -eq 0 ] || how="$how; fork dependencies: ${DEP_PURLS[*]##*/}"
     elif [ "${#FALLBACK_DIRS[@]}" -gt 0 ]; then
       for dir in "${FALLBACK_DIRS[@]}"; do register_dir "$dir" || exit 1; done
       how="fallback ${FALLBACK_DIRS[*]} (${MAP_NOTE})"
