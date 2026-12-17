@@ -1,8 +1,9 @@
 #!/bin/bash
+# shellcheck disable=SC2034  # MAPPED_DIRS, MAP_NOTE etc. are outputs read by the caller
 # purl.sh — resolve product purls for git-csaf-vex-gen-ci.sh
 #
 # Sourced by git-csaf-vex-gen-ci.sh; not meant to be run on its own. Defines
-# functions only, so sourcing it has no side effects.
+# functions and empty registries only, so sourcing it has no side effects.
 #
 # A scanner applies a VEX statement only when the product purl matches the purl
 # it builds for the package it found: same type, namespace, name and version
@@ -16,19 +17,33 @@
 #   cargo   pkg:cargo/<name>@<version>                       (Cargo.toml)
 #   generic pkg:generic/<repo name>@<release tag>            (fallback; scanners rarely match it)
 #
-# Entry point: resolve_products. It must run inside the target repository and
-# reads these globals:
+# Which modules are products is decided per CVE from the files its fix commits
+# changed (map_commits_to_modules): each file belongs to the nearest module
+# directory above it. Directories are relative to the repo root; "." is the root.
+#
+# Reads these globals:
 #   EST_RELEASE_TAG   release tag; build files are read at this tag (HEAD if empty)
 #   ECOSYSTEM         auto, maven, gradle, golang, npm, pypi, cargo or generic
-#   PRODUCT_PATHS     array of module directories to resolve
-#   PRODUCT_PURLS     array of explicit purls (kept as given)
 #   PRODUCT_NAME      repo name, used for generic purls
 #   PRODUCT_VERSION   release tag or since-ref, used for generic purls
-# and sets:
-#   PRODUCTS_JSON     JSON array of {id, name, version, purl}
-#   PRODUCT_IDS_JSON  JSON array of the product IDs
 
 readonly PURL_ECOSYSTEMS="auto maven gradle golang npm pypi cargo generic"
+
+# Module directories that are never shipped products
+readonly IGNORED_MODULE_RE='/(src/(test|it)|testdata|node_modules|vendor)/'
+# Changed files that say nothing about which module ships a fix
+readonly SKIP_FILE_RE='(^|/)(src/(test|it)|testdata|tests?|__tests__|docs?|\.github)/|_test\.go$|\.(spec|test)\.[cm]?[jt]sx?$|\.(md|adoc|rst)$'
+# Build and dependency files; a change to one in an aggregator is build-wide
+readonly BUILD_FILE_RE='(^|/)(pom\.xml|[^/]*\.gradle(\.kts)?|gradle\.properties|libs\.versions\.toml|go\.(mod|sum)|package(-lock)?\.json|npm-shrinkwrap\.json|yarn\.lock|pnpm-lock\.yaml|Cargo\.(toml|lock)|pyproject\.toml|setup\.(cfg|py)|poetry\.lock|uv\.lock|Pipfile(\.lock)?|requirements[^/]*\.txt)$'
+
+declare -A MODULE_DIRS=()     # module directory -> 1 (the root "." is always a module)
+declare -A PURLS_FOR=()       # module directory -> its purls, newline separated
+declare -A AGGREGATOR=()      # module directory -> yes/no
+declare -A PRODUCT_ID_OF=()   # purl -> CSAFPID-nnnn
+PRODUCT_LIST=()               # registered purls, in product ID order
+REG_IDS=()                    # product IDs collected by register_dir/register_purl
+MAPPED_DIRS=()                # result of map_commits_to_modules
+MAP_NOTE=""                   # why map_commits_to_modules found no module
 
 # Fails unless $1 is a supported --ecosystem value
 validate_ecosystem() {
@@ -38,8 +53,27 @@ validate_ecosystem() {
   esac
 }
 
+# Sets TREE_REF (build files are read at the release tag, not the working tree)
+# and TAG_VERSION (release tag minus any path prefix and leading non-digits:
+# v5.2.5-est-1 -> 5.2.5-est-1, kustomize/v1.24.0-est-2 -> 1.24.0-est-2).
+purl_init() {
+  TREE_REF="${EST_RELEASE_TAG:-HEAD}"
+  TAG_VERSION=""
+  if [ -n "$EST_RELEASE_TAG" ]; then
+    TAG_VERSION="${EST_RELEASE_TAG##*/}"
+    if [[ "$TAG_VERSION" =~ ^[^0-9]*([0-9].*)$ ]]; then TAG_VERSION="${BASH_REMATCH[1]}"; fi
+  fi
+}
+
+# "./a/b/" -> "a/b"; "", "." and "./" -> "."
+normalize_dir() {
+  local p="${1#./}"
+  p="${p%/}"
+  echo "${p:-.}"
+}
+
 git_has()  { git cat-file -e "${TREE_REF}:$1" 2>/dev/null; }
-git_file() { git show "${TREE_REF}:$1" 2>/dev/null; }
+git_file() { git show "${TREE_REF}:$1" 2>/dev/null || true; }
 
 # Prints groupId, artifactId, version and packaging (tab separated) of the pom on
 # stdin. groupId and version fall back to <parent>; ${prop} references are
@@ -93,6 +127,10 @@ gradle_get() {
   sed -n -E "s/^[[:space:]]*(project\.)?$1[[:space:]]*=[[:space:]]*['\"]([^'\"\$]+)['\"].*/\2/p" | head -1
 }
 
+# Gradle settings (root settings.gradle[.kts]) and whether it includes subprojects
+gradle_settings() { git_file settings.gradle; git_file settings.gradle.kts; }
+gradle_is_multi_project() { grep -qE '^[[:space:]]*include[[:space:](]' <<< "$(gradle_settings)"; }
+
 # Literal string value of `key = "x"` inside [section] of a TOML/INI file on stdin
 section_get() {
   awk -v sec="$1" -v key="$2" '
@@ -137,23 +175,55 @@ detect_ecosystem() {
   fi
 }
 
-# Prints the product purl(s) for the module in directory $1 ("" = repo root).
-resolve_purls() {
-  local dir="$1" d="" label eco
-  [ -z "$dir" ] || d="${dir}/"
-  label="${dir:-repo root}"
-
-  if [ -n "$dir" ] && [ "$(git cat-file -t "${TREE_REF}:${dir}" 2>/dev/null)" != tree ]; then
-    echo "Error: --product-path '$dir' is not a directory at ${TREE_REF}" >&2; return 1
-  fi
-
-  eco="$ECOSYSTEM"
+# Build system of module directory $1
+eco_for_dir() {
+  local dir="$1" d="" eco="$ECOSYSTEM"
+  [ "$dir" = . ] || [ -z "$dir" ] || d="${dir}/"
   if [ "$eco" = auto ]; then
     eco=$(detect_ecosystem "$d")
     # Gradle subprojects are often configured entirely from the root build
     # (no build file of their own), so inherit the root's build system.
-    [ "$eco" != generic ] || [ -z "$dir" ] || eco=$(detect_ecosystem "")
+    if [ "$eco" = generic ] && [ -n "$d" ]; then eco=$(detect_ecosystem ""); fi
   fi
+  echo "$eco"
+}
+
+# True if module directory $1 only groups other modules and is never shipped
+# itself: a pom-packaging pom, a multi-project Gradle root, a Cargo workspace
+# root or an npm workspaces root.
+is_aggregator() {
+  local dir="$1" d=""
+  [ "$dir" = . ] || [ -z "$dir" ] || d="${dir}/"
+  case "$(eco_for_dir "$dir")" in
+    maven)  git_has "${d}pom.xml" && [ "$(git_file "${d}pom.xml" | pom_coords | cut -f4)" = pom ] ;;
+    gradle) [ -z "$d" ] && gradle_is_multi_project ;;
+    cargo)  git_has "${d}Cargo.toml" && [ -z "$(git_file "${d}Cargo.toml" | section_get package name)" ] ;;
+    npm)    git_has "${d}package.json" && git_file "${d}package.json" | jq -e 'has("workspaces")' >/dev/null 2>&1 ;;
+    *)      return 1 ;;
+  esac
+}
+
+# Cached is_aggregator
+module_is_aggregator() {
+  local key="${1:-.}"
+  if [ -z "${AGGREGATOR[$key]:-}" ]; then
+    if is_aggregator "$key"; then AGGREGATOR[$key]=yes; else AGGREGATOR[$key]=no; fi
+  fi
+  [ "${AGGREGATOR[$key]}" = yes ]
+}
+
+# Prints the product purl(s) for the module in directory $1 ("." = repo root).
+resolve_purls() {
+  local dir="$1" d="" label eco
+  [ "$dir" != . ] || dir=""
+  [ -z "$dir" ] || d="${dir}/"
+  label="${dir:-repo root}"
+
+  if [ -n "$dir" ] && [ "$(git cat-file -t "${TREE_REF}:${dir}" 2>/dev/null)" != tree ]; then
+    echo "Error: product directory '$dir' is not a directory at ${TREE_REF}" >&2; return 1
+  fi
+
+  eco=$(eco_for_dir "$dir")
 
   local group="" name="" version="" packaging="" settings="" build="" lower
   case "$eco" in
@@ -162,7 +232,7 @@ resolve_purls() {
       IFS=$'\t' read -r group name version packaging < <(git_file "${d}pom.xml" | pom_coords)
       if [ "$packaging" = pom ]; then
         echo "Error: $label pom.xml (${group}:${name}) has packaging 'pom', so it is a parent/aggregator that scanners never report." >&2
-        echo "  Pass --product-path for each shipped module (e.g. --product-path hazelcast), or --product-purl." >&2
+        echo "  Name a shipped module instead (e.g. hazelcast), or pass --product-purl." >&2
         return 1
       fi
       [ -n "$group" ] && [ -n "$name" ] \
@@ -179,9 +249,9 @@ resolve_purls() {
         build=$(git_file "${d}build.gradle"; git_file "${d}build.gradle.kts"
                 git_file "${d}$(basename "$dir").gradle"; git_file "${d}$(basename "$dir").gradle.kts")
       fi
-      settings=$(git_file "settings.gradle"; git_file "settings.gradle.kts")
-      if [ -z "$dir" ] && grep -qE '^[[:space:]]*include[[:space:](]' <<< "$settings"; then
-        echo "Error: $label is a multi-project Gradle build; pass --product-path for each shipped module (e.g. --product-path spring-core), or --product-purl." >&2
+      settings=$(gradle_settings)
+      if [ -z "$dir" ] && gradle_is_multi_project; then
+        echo "Error: $label is a multi-project Gradle build, which scanners never report; name a subproject instead (e.g. spring-core), or pass --product-purl." >&2
         return 1
       fi
       # group/version: module build file, module gradle.properties, then the root ones
@@ -244,7 +314,7 @@ resolve_purls() {
     cargo)
       git_has "${d}Cargo.toml" || { echo "Error: no Cargo.toml in $label at ${TREE_REF}" >&2; return 1; }
       name=$(git_file "${d}Cargo.toml" | section_get package name)
-      [ -n "$name" ] || { echo "Error: ${d}Cargo.toml has no [package] (a workspace root?); pass --product-path for each shipped crate" >&2; return 1; }
+      [ -n "$name" ] || { echo "Error: ${d}Cargo.toml has no [package] (a workspace root?); name a shipped crate instead" >&2; return 1; }
       version=$(git_file "${d}Cargo.toml" | section_get package version)
       # `version.workspace = true` inherits [workspace.package] from the root Cargo.toml
       if [ -z "$version" ] && [ "$(git_file "${d}Cargo.toml" | section_get package 'version\.workspace')" = true ]; then
@@ -261,47 +331,139 @@ resolve_purls() {
   esac
 }
 
-# Resolves PRODUCT_PATHS (default: the repo root) into purls, appends them to
-# PRODUCT_PURLS, and sets PRODUCTS_JSON and PRODUCT_IDS_JSON.
-resolve_products() {
-  local path resolved p
+# ─── Product registry ──────────────────────────────────────────────────────
 
-  # Build files are read at the release tag, not from the working tree
-  TREE_REF="${EST_RELEASE_TAG:-HEAD}"
+# Resolves and caches the purls of module directory $1 (fails on bad modules)
+load_dir_purls() {
+  local key purls
+  key=$(normalize_dir "$1")
+  [ -z "${PURLS_FOR[$key]+x}" ] || return 0
+  purls=$(resolve_purls "$key") || return 1
+  PURLS_FOR[$key]="$purls"
+}
 
-  # Version taken from the release tag: path prefix and leading non-digits removed
-  # (v5.2.5-est-1 -> 5.2.5-est-1, camel-3.14.10-est-1 -> 3.14.10-est-1,
-  #  kustomize/v1.24.0-est-2 -> 1.24.0-est-2)
-  TAG_VERSION=""
-  if [ -n "$EST_RELEASE_TAG" ]; then
-    TAG_VERSION="${EST_RELEASE_TAG##*/}"
-    if [[ "$TAG_VERSION" =~ ^[^0-9]*([0-9].*)$ ]]; then TAG_VERSION="${BASH_REMATCH[1]}"; fi
-  fi
-
-  if [ "${#PRODUCT_PURLS[@]}" -eq 0 ] && [ "${#PRODUCT_PATHS[@]}" -eq 0 ]; then
-    PRODUCT_PATHS=("")
-  fi
-  for path in ${PRODUCT_PATHS[@]+"${PRODUCT_PATHS[@]}"}; do
-    path="${path#./}"; path="${path%/}"; [ "$path" != . ] || path=""
-    resolved=$(resolve_purls "$path") || return 1
-    while IFS= read -r p; do PRODUCT_PURLS+=("$p"); done <<< "$resolved"
-  done
-
+# Registers purl $1 as a product (once) and appends its ID to REG_IDS.
+register_purl() {
+  local p="$1"
   # A purl without a version matches every version, so a "fixed" claim would also
   # hide the CVE in vulnerable upstream releases.
-  for p in "${PRODUCT_PURLS[@]}"; do
-    [[ "$p" =~ ^pkg:[a-z][a-z0-9.+-]*/[^@]+@[^@?#]+([?#].*)?$ ]] \
-      || { echo "Error: product purl '$p' is not of the form pkg:<type>/<name>@<version>" >&2; return 1; }
-  done
+  [[ "$p" =~ ^pkg:[a-z][a-z0-9.+-]*/[^@]+@[^@?#]+([?#].*)?$ ]] \
+    || { echo "Error: product purl '$p' is not of the form pkg:<type>/<name>@<version>" >&2; return 1; }
+  if [ -z "${PRODUCT_ID_OF[$p]:-}" ]; then
+    PRODUCT_LIST+=("$p")
+    PRODUCT_ID_OF[$p]=$(printf 'CSAFPID-%04d' "${#PRODUCT_LIST[@]}")
+  fi
+  REG_IDS+=("${PRODUCT_ID_OF[$p]}")
+}
 
-  # Products as a JSON array of {id, name, version, purl}; de-duplicated, IDs in order
-  PRODUCTS_JSON=$(printf '%s\n' "${PRODUCT_PURLS[@]}" | awk '!seen[$0]++' | jq -R -s -c '
-    split("\n") | map(select(length > 0)) | to_entries | map({
-      id: ("CSAFPID-" + ((.key + 1) | tostring | ("000" + .)[-4:])),
-      purl: .value,
-      name: (.value | sub("^pkg:[^/]+/"; "") | sub("[@?#].*$"; "") | split("/") | last),
-      version: (.value | sub("^[^@]*@"; "") | sub("[?#].*$"; ""))
-    })')
-  # shellcheck disable=SC2034  # output, read by the caller
-  PRODUCT_IDS_JSON=$(jq -c 'map(.id)' <<< "$PRODUCTS_JSON")
+# Registers every purl of module directory $1 and appends their IDs to REG_IDS.
+register_dir() {
+  local key p
+  key=$(normalize_dir "$1")
+  load_dir_purls "$key" || return 1
+  while IFS= read -r p; do
+    [ -z "$p" ] || register_purl "$p" || return 1
+  done <<< "${PURLS_FOR[$key]}"
+}
+
+# REG_IDS as a sorted, de-duplicated JSON array
+ids_json() {
+  printf '%s\n' ${REG_IDS[@]+"${REG_IDS[@]}"} | jq -R -s -c 'split("\n") | map(select(length > 0)) | unique'
+}
+
+# Registered products as a JSON array of {id, purl, name, version}
+products_json() {
+  local p
+  for p in ${PRODUCT_LIST[@]+"${PRODUCT_LIST[@]}"}; do
+    printf '%s\t%s\n' "${PRODUCT_ID_OF[$p]}" "$p"
+  done | jq -R -s -c '
+    split("\n") | map(select(length > 0) | split("\t") | {
+      id: .[0],
+      purl: .[1],
+      name: (.[1] | sub("^pkg:[^/]+/"; "") | sub("[@?#].*$"; "") | split("/") | last),
+      version: (.[1] | sub("^[^@]*@"; "") | sub("[?#].*$"; ""))
+    })'
+}
+
+# ─── Fix commits -> modules ────────────────────────────────────────────────
+
+# Indexes the module directories at TREE_REF: every directory with a build file
+# (pom.xml, build.gradle[.kts], <dir>.gradle[.kts], go.mod, Cargo.toml,
+# package.json, pyproject.toml, setup.cfg, setup.py) and every subproject
+# included from settings.gradle[.kts]. Test, vendor and node_modules trees are
+# skipped.
+index_modules() {
+  local f base dir inc
+  MODULE_DIRS=()
+  while IFS= read -r f; do
+    base="${f##*/}"
+    dir="."; [[ "$f" != */* ]] || dir="${f%/*}"
+    case "$base" in
+      pom.xml|build.gradle|build.gradle.kts|go.mod|Cargo.toml|package.json|pyproject.toml|setup.cfg|setup.py) ;;
+      *.gradle|*.gradle.kts) [ "${base%%.gradle*}" = "${dir##*/}" ] || continue ;;
+      *) continue ;;
+    esac
+    [ "$dir" != . ] || continue
+    [[ "/$dir/" =~ $IGNORED_MODULE_RE ]] && continue
+    MODULE_DIRS[$dir]=1
+  done < <(git ls-tree -r --name-only "$TREE_REF" \
+             | grep -E '(^|/)(pom\.xml|[^/]+\.gradle(\.kts)?|go\.mod|Cargo\.toml|package\.json|pyproject\.toml|setup\.(cfg|py))$' || true)
+
+  # Gradle: include 'a', ':b:c'  ->  a, b/c
+  while IFS= read -r inc; do
+    inc="${inc#:}"; inc="${inc//:/\/}"
+    [ -z "$inc" ] || MODULE_DIRS[$inc]=1
+  done < <(gradle_settings | grep -E '^[[:space:]]*include[[:space:](]' \
+             | grep -oE "['\"][^'\"]+['\"]" | tr -d "'\"" || true)
+}
+
+# Nearest module directory containing file $1 ("." if none below the root)
+module_dir_for() {
+  local d="."
+  [[ "$1" != */* ]] || d="${1%/*}"
+  while [ "$d" != . ] && [ -z "${MODULE_DIRS[$d]:-}" ]; do
+    if [[ "$d" == */* ]]; then d="${d%/*}"; else d="."; fi
+  done
+  echo "$d"
+}
+
+# Files changed by commit $1 (for a merge: everything it brought in vs. its
+# first parent, i.e. the whole pull request)
+commit_files() {
+  local sha="$1"
+  if git rev-parse -q --verify "${sha}^2" >/dev/null; then
+    git diff --name-only "${sha}^1" "$sha"
+  else
+    git diff-tree --no-commit-id --name-only -r --root "$sha"
+  fi
+}
+
+# Maps the files changed by commits "$@" to the modules that ship them.
+# Sets MAPPED_DIRS (empty if no module could be identified) and MAP_NOTE (why).
+# Test, doc and CI files are ignored. A build file changed in an aggregator
+# (e.g. a dependency bump in the root pom) affects every module, so it does not
+# identify one.
+map_commits_to_modules() {
+  local sha f dir files build_wide=""
+  local -A seen=()
+  MAPPED_DIRS=(); MAP_NOTE=""
+
+  files=$(for sha in "$@"; do commit_files "$sha"; done | sort -u)
+  while IFS= read -r f; do
+    [ -n "$f" ] || continue
+    [[ "$f" =~ $SKIP_FILE_RE ]] && continue
+    dir=$(module_dir_for "$f")
+    if module_is_aggregator "$dir"; then
+      if [[ "$f" =~ $BUILD_FILE_RE ]]; then build_wide="${build_wide:+$build_wide, }$f"; fi
+      continue
+    fi
+    if [ -z "${seen[$dir]:-}" ]; then seen[$dir]=1; MAPPED_DIRS+=("$dir"); fi
+  done <<< "$files"
+
+  if [ "${#MAPPED_DIRS[@]}" -eq 0 ]; then
+    if [ "$#" -eq 0 ]; then MAP_NOTE="no fix commit (only mentioned in release notes)"
+    elif [ -n "$build_wide" ]; then MAP_NOTE="only build-wide changes: $build_wide"
+    else MAP_NOTE="fix commits change no shipped files"
+    fi
+  fi
 }

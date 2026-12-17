@@ -39,9 +39,10 @@ Usage: ./git-csaf-vex-gen-ci.sh [repo-path] [product-purl] [OPTIONS]
   repo-path       path to the git repo (default: .)
   product-purl    PURL for the product (same as --product-purl)
 
-Product options (default: detect one product from the repo root):
-  --product-path DIR    directory of a shipped module, relative to the repo root; repeatable
-  --product-purl PURL   explicit product purl, skips detection; repeatable
+Product options (default: per CVE, the modules its fix commits changed):
+  --fallback-path DIR   module for CVEs whose fix commits don't identify one; repeatable
+  --product-path DIR    shipped module for every CVE (overrides detection); repeatable
+  --product-purl PURL   explicit product purl for every CVE (overrides detection); repeatable
   --ecosystem NAME      maven, gradle, golang, npm, pypi, cargo or generic (default: auto-detect)
 
 Options:
@@ -69,22 +70,39 @@ The script reads it from the build files at the release tag (the logic is in `pu
 | none of the above | `pkg:generic/<repo name>@<release tag>`, with a warning. Scanners rarely report generic purls, so pass `--product-purl`. |
 
 - The version comes from the build file. If it is missing, a `-SNAPSHOT`, or dynamic (`${...}`, `attr:`), the release tag version is used instead (`v5.3.39-est-1` gives `5.3.39-est-1`). Go module versions always come from the tag.
-- Multi-module builds: a root `pom.xml` with `<packaging>pom</packaging>`, or a Gradle build that `include`s subprojects, is never what a scanner reports, so the script stops and asks for `--product-path`. List every module that ships, or at least every module a fix touched. Every product is marked `fixed` for every CVE found, so only list modules that contain the fixes.
 - Go module paths are emitted as written, plus a lowercased copy if they differ (Trivy lowercases, Grype does not).
 - Use `--product-purl` for anything detection gets wrong, such as shaded or renamed artifacts, container images (`pkg:oci/...`), or builds the script can't read.
 
+### Which modules each CVE is fixed in
+
+Multi-module repos ship several artifacts, and a fix usually lands in only some of them. So, by default, each CVE is marked `fixed` only in the modules its fix commits changed:
+
+1. Every commit that names the CVE is collected: matching commit messages, and the merge commit of matching PRs (a merge counts as the whole PR).
+2. Each changed file is mapped to the nearest directory above it with a build file (`pom.xml`, `build.gradle[.kts]`, `<dir>.gradle`, `go.mod`, `Cargo.toml`, `package.json`, `pyproject.toml`, `setup.cfg`/`setup.py`, or a Gradle `include`).
+3. Test, doc and CI files (`src/test/`, `testdata/`, `docs/`, `.github/`, `*_test.go`, `*.md`, ...) are ignored.
+4. Files in an aggregator are skipped. An aggregator is a root `pom.xml` with `<packaging>pom</packaging>`, a multi-project Gradle root, a Cargo workspace root or an npm workspaces root; scanners never report these.
+
+A CVE ends up with no module when its fix only touches build-wide files, such as a dependency bump in the parent pom, or when it is only named in release notes. Those CVEs get the `--fallback-path` modules, or the repo root if the root is itself a shipped module (a single-module project). Otherwise the run fails and lists the CVEs, rather than guess.
+
+`--product-path` and `--product-purl` turn detection off: every CVE is marked fixed in exactly those products.
+
 ```bash
-# Maven multi-module: the core jar and the Spring integration
+# Maven multi-module. Code fixes map to their modules; the Jackson bump in the
+# parent pom is build-wide, so those CVEs fall back to the core jar.
+./git-csaf-vex-gen-ci.sh . --release-tag v5.2.5-est-1 --fallback-path hazelcast
+
+# Gradle multi-project: each backport maps to the spring-* modules it changed
+./git-csaf-vex-gen-ci.sh . --release-tag v5.3.39-est-1
+
+# Go: single module at the root, so every CVE maps to it
+./git-csaf-vex-gen-ci.sh . --release-tag v1.7.3-est-1
+
+# Same products for every CVE, no detection
 ./git-csaf-vex-gen-ci.sh . --release-tag v5.2.5-est-1 \
   --product-path hazelcast --product-path hazelcast-spring
-
-# Gradle multi-project
-./git-csaf-vex-gen-ci.sh . --release-tag v5.3.39-est-1 \
-  --product-path spring-core --product-path spring-web
-
-# Go: the root module is detected from go.mod
-./git-csaf-vex-gen-ci.sh . --release-tag v1.7.3-est-1
 ```
+
+The run prints `CVE -> product IDs (reason)` for every CVE. Check it before publishing.
 
 Check the result before publishing. Scan something that depends on the release with and without the VEX (`trivy ... --vex combined.csaf.json --show-suppressed`), and confirm the CVEs move to suppressed.
 
@@ -113,7 +131,7 @@ Files are written to the output directory (default `vex-output/`):
 - `combined.csaf.json`: one CSAF 2.0 VEX document listing every CVE as `fixed` in the release
 - `CVE-YYYY-NNNN.csaf.json`: one document per CVE (only with `--per-cve`)
 
-The product tree has one product per purl (`CSAFPID-0001`, `CSAFPID-0002`, ...). Each vulnerability entry lists all of them as `fixed`, and has a description note pointing at the commit, PR or release that referenced the CVE, and a `vendor_fix` remediation. The tracking ID is `nordix-<product>-vex-<date>`. The publisher is `EST` (`https://github.com/Nordix`) and the TLP label is `WHITE`.
+The product tree has one product per purl (`CSAFPID-0001`, `CSAFPID-0002`, ...). Each vulnerability entry lists the products it is fixed in (see above), and has a description note pointing at the commit, PR or release that referenced the CVE, and a `vendor_fix` remediation. The tracking ID is `nordix-<product>-vex-<date>`. The publisher is `EST` (`https://github.com/Nordix`) and the TLP label is `WHITE`.
 
 If no CVE references are found, no VEX file is written.
 
@@ -154,7 +172,8 @@ Pin to a release tag, or to a full commit SHA for the strictest pinning. Avoid `
 | `since-ref`     | | Tag or commit to scan from. Overrides the derived base tag. |
 | `upstream-url`     | | Upstream repo URL for fetching the base tag. |
 | `product-purl`     | | Product purl(s), whitespace separated. Skips detection. |
-| `product-path`     | | Shipped module directories, whitespace separated (e.g. `hazelcast hazelcast-spring`). Needed for multi-module builds. |
+| `fallback-path`     | | Modules for CVEs whose fix commits don't identify one, whitespace separated (e.g. `hazelcast`). |
+| `product-path`     | | Shipped module directories for every CVE, whitespace separated. Overrides detection. |
 | `ecosystem`     | auto-detect | `maven`, `gradle`, `golang`, `npm`, `pypi`, `cargo` or `generic`. |
 | `repo-path`     | `.` | Folder of the repository to scan. |
 | `output-dir`     | `vex-output` | Where to write the VEX files. |

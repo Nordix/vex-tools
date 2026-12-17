@@ -30,10 +30,19 @@
 #   repo-path:       path to the git repo (default: .)
 #   product-purl:    PURL for the product (same as --product-purl)
 #
-# Product options (default: detect one product from the repo root):
+# Products: by default each CVE is marked fixed in the modules its fix commits
+# changed (the nearest pom.xml, build.gradle, go.mod, ... above each changed
+# file). Test, doc and CI files are ignored. CVEs whose fixes only touch
+# build-wide files (e.g. a dependency bump in a parent pom) or that have no fix
+# commit fall back to --fallback-path, else to the repo root if it is a shipped
+# module, else the run fails.
 #   --product-path DIR     directory of a shipped module, relative to the repo root
-#                          (e.g. hazelcast, spring-core, api); repeatable
-#   --product-purl PURL    explicit product purl, skips detection; repeatable
+#                          (e.g. hazelcast, spring-core, api); repeatable. Overrides
+#                          detection: every CVE is marked fixed in these products.
+#   --product-purl PURL    explicit product purl; repeatable. Overrides detection
+#                          like --product-path.
+#   --fallback-path DIR    module directory for CVEs whose fix commits don't
+#                          identify a module; repeatable
 #   --ecosystem NAME       build system to read instead of auto-detecting:
 #                          maven, gradle, golang, npm, pypi, cargo or generic
 #
@@ -53,7 +62,7 @@
 
 set -euo pipefail
 
-# Product purl resolution (resolve_products, validate_ecosystem)
+# Product purl resolution and fix-commit -> module mapping
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=purl.sh
 source "$SCRIPT_DIR/purl.sh"
@@ -68,6 +77,7 @@ REPO_PATH=""
 PRODUCT_PURL=""
 PRODUCT_PURLS=()
 PRODUCT_PATHS=()
+FALLBACK_PATHS=()
 ECOSYSTEM="auto"
 PER_CVE=false
 
@@ -91,6 +101,7 @@ while [[ $# -gt 0 ]]; do
     --upstream-url)  require_value "$@"; UPSTREAM_URL="$2"; shift 2 ;;
     --product-path)  require_value "$@"; PRODUCT_PATHS+=("$2"); shift 2 ;;
     --product-purl)  require_value "$@"; PRODUCT_PURLS+=("$2"); shift 2 ;;
+    --fallback-path) require_value "$@"; FALLBACK_PATHS+=("$2"); shift 2 ;;
     --ecosystem)     require_value "$@"; ECOSYSTEM="$2"; shift 2 ;;
     --per-cve)       PER_CVE=true; shift ;;
     -*)              echo "Unknown option: $1" >&2; exit 1 ;;
@@ -231,23 +242,44 @@ fi
 
 # ─── Resolve products ──────────────────────────────────────────────────────
 # Product purls are read from the build files at the release tag (see purl.sh).
+# Unless --product-path/--product-purl is given, products are chosen per CVE
+# after the scan, from the modules its fix commits changed.
 
 # Name used in the document title and tracking ID (never contains a slash)
 PRODUCT_NAME=$(basename "$(git remote get-url origin 2>/dev/null | sed 's|\.git$||')")
 PRODUCT_VERSION="${EST_RELEASE_TAG:-${SINCE_REF}}"
 VENDOR_NAME="$PUBLISHER_NAME"
 
-resolve_products || exit 1
-echo "Products:"
-jq -r '.[] | "   \(.id) \(.purl)"' <<< "$PRODUCTS_JSON"
+purl_init
+index_modules
+
+# Explicit products apply to every CVE
+OVERRIDE_IDS=""
+if [ "${#PRODUCT_PATHS[@]}" -gt 0 ] || [ "${#PRODUCT_PURLS[@]}" -gt 0 ]; then
+  REG_IDS=()
+  for dir in ${PRODUCT_PATHS[@]+"${PRODUCT_PATHS[@]}"}; do register_dir "$dir" || exit 1; done
+  for p in ${PRODUCT_PURLS[@]+"${PRODUCT_PURLS[@]}"}; do register_purl "$p" || exit 1; done
+  OVERRIDE_IDS=$(ids_json)
+  [ "${#FALLBACK_PATHS[@]}" -eq 0 ] \
+    || echo "Warning: --fallback-path is ignored when --product-path or --product-purl is given" >&2
+  echo "Products (applied to every CVE):"
+  products_json | jq -r '.[] | "   \(.id) \(.purl)"'
+fi
+
+# Check fallback modules now, so a bad path fails before the GitHub scans
+for dir in ${FALLBACK_PATHS[@]+"${FALLBACK_PATHS[@]}"}; do load_dir_purls "$dir" || exit 1; done
 
 # ─── Helper: record CVE ────────────────────────────────────────────────────
 
 # CVE -> first source that reported it (earliest source wins)
 declare -A CVE_MAP=()
+# CVE -> fix commit SHAs from every source that named it (space separated)
+declare -A CVE_SHAS=()
 
 record_cve() {
-  local cve="$1" source="$2" note="$3" remediation="$4"
+  local cve="$1" source="$2" note="$3" remediation="$4" sha="${5:-}"
+
+  [ -z "$sha" ] || CVE_SHAS[$cve]="${CVE_SHAS[$cve]:-} $sha"
 
   if [ -n "${CVE_MAP[$cve]:-}" ]; then
     return 0
@@ -259,13 +291,11 @@ record_cve() {
     --arg commit "$source" \
     --arg note "$note" \
     --arg remediation "$remediation" \
-    --argjson ids "$PRODUCT_IDS_JSON" \
     '{
       cve: $cve,
       commit: $commit,
       notes: [{category: "description", text: $note}],
-      product_status: {fixed: $ids},
-      remediations: [{category: "vendor_fix", details: $remediation, product_ids: $ids}]
+      remediations: [{category: "vendor_fix", details: $remediation}]
     }' >> "$CVE_ENTRIES_FILE"
   echo "   $cve ($source)"
 }
@@ -305,7 +335,8 @@ while IFS= read -r -d '' line; do
     commit_msg=$(echo "$rest" | head -1)
     record_cve "$cve" "${commit_hash:0:12}" \
       "Fixed via commit ${commit_hash:0:12}: ${commit_msg}" \
-      "Update to ${PRODUCT_NAME} ${PRODUCT_VERSION} or later (fork commit ${commit_hash:0:12})"
+      "Update to ${PRODUCT_NAME} ${PRODUCT_VERSION} or later (fork commit ${commit_hash:0:12})" \
+      "$commit_hash"
   done
 done < <(git log "$LOG_RANGE" --reverse --format="%H %s %b%x00")
 
@@ -350,7 +381,8 @@ else
     for cve in $pr_cves; do
       record_cve "$cve" "pr:${pr_num}" \
         "Fixed via PR #${pr_num} (commit ${pr_sha:0:12}): ${pr_title}" \
-        "Update to ${PRODUCT_NAME} ${PRODUCT_VERSION} or later (fork PR #${pr_num}, commit ${pr_sha:0:12})"
+        "Update to ${PRODUCT_NAME} ${PRODUCT_VERSION} or later (fork PR #${pr_num}, commit ${pr_sha:0:12})" \
+        "$pr_sha"
     done
   done < "$PR_TSV"
 fi
@@ -395,6 +427,61 @@ fi
 
 echo "Found $cve_count CVEs"
 
+# ─── Assign products to CVEs ───────────────────────────────────────────────
+
+ASSIGNED_FILE="$WORK_DIR/cve-assigned.ndjson"
+: > "$ASSIGNED_FILE"
+
+if [ -n "$OVERRIDE_IDS" ]; then
+  jq -c --argjson ids "$OVERRIDE_IDS" \
+    '.product_status = {fixed: $ids} | .remediations[0].product_ids = $ids' \
+    "$CVE_ENTRIES_FILE" > "$ASSIGNED_FILE"
+else
+  # Fallback for CVEs whose fix commits don't identify a module: --fallback-path,
+  # else the repo root when it is itself a shipped module.
+  FALLBACK_DIRS=(${FALLBACK_PATHS[@]+"${FALLBACK_PATHS[@]}"})
+  if [ "${#FALLBACK_DIRS[@]}" -eq 0 ] && ! module_is_aggregator .; then
+    FALLBACK_DIRS=(.)
+  fi
+
+  echo "Mapping fix commits to modules..."
+  unresolved=()
+  while IFS= read -r entry; do
+    cve=$(jq -r '.cve' <<< "$entry")
+    read -r -a shas <<< "${CVE_SHAS[$cve]:-}"
+    map_commits_to_modules ${shas[@]+"${shas[@]}"}
+
+    REG_IDS=()
+    if [ "${#MAPPED_DIRS[@]}" -gt 0 ]; then
+      for dir in "${MAPPED_DIRS[@]}"; do register_dir "$dir" || exit 1; done
+      how="changed modules: ${MAPPED_DIRS[*]}"
+    elif [ "${#FALLBACK_DIRS[@]}" -gt 0 ]; then
+      for dir in "${FALLBACK_DIRS[@]}"; do register_dir "$dir" || exit 1; done
+      how="fallback ${FALLBACK_DIRS[*]} (${MAP_NOTE})"
+    else
+      unresolved+=("$cve: $MAP_NOTE")
+      continue
+    fi
+    ids=$(ids_json)
+    echo "   $cve -> $(jq -r 'join(" ")' <<< "$ids") ($how)"
+    jq -c --argjson ids "$ids" \
+      '.product_status = {fixed: $ids} | .remediations[0].product_ids = $ids' \
+      <<< "$entry" >> "$ASSIGNED_FILE"
+  done < "$CVE_ENTRIES_FILE"
+
+  if [ "${#unresolved[@]}" -gt 0 ]; then
+    echo "Error: cannot tell which shipped module fixes these CVEs:" >&2
+    printf '  %s\n' "${unresolved[@]}" >&2
+    echo "  Pass --fallback-path DIR for the module(s) they apply to (e.g. --fallback-path hazelcast)," >&2
+    echo "  or --product-path / --product-purl to set the products for every CVE." >&2
+    exit 1
+  fi
+fi
+
+PRODUCTS_JSON=$(products_json)
+echo "Products:"
+jq -r '.[] | "   \(.id) \(.purl)"' <<< "$PRODUCTS_JSON"
+
 # ─── Timestamps & IDs ──────────────────────────────────────────────────────
 
 NOW_ISO=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
@@ -407,6 +494,7 @@ build_csaf_doc() {
   local title="$1"
   local tracking_id="$2"
   local vulns_json="$3"
+  local products="${4:-$PRODUCTS_JSON}"
 
   jq -n \
     --arg title "$title" \
@@ -415,7 +503,7 @@ build_csaf_doc() {
     --arg pub_name "$PUBLISHER_NAME" \
     --arg pub_ns "$PUBLISHER_NS" \
     --arg vendor "$VENDOR_NAME" \
-    --argjson products "$PRODUCTS_JSON" \
+    --argjson products "$products" \
     --argjson vulns "$vulns_json" \
     '{
       document: {
@@ -465,7 +553,7 @@ build_csaf_doc() {
 mkdir -p "$OUTPUT_DIR"
 
 # Build combined vulnerabilities array from newline-delimited JSON (single jq call)
-VULNS_JSON=$(jq -s '[.[] | del(.commit)]' "$CVE_ENTRIES_FILE")
+VULNS_JSON=$(jq -s '[.[] | del(.commit)]' "$ASSIGNED_FILE")
 
 COMBINED_FILE="$OUTPUT_DIR/combined.csaf.json"
 build_csaf_doc \
@@ -477,11 +565,14 @@ if [ "$PER_CVE" = true ]; then
   while IFS= read -r entry; do
     cve=$(echo "$entry" | jq -r '.cve')
     vuln_json=$(echo "$entry" | jq '[del(.commit)]')
+    # Only the products this CVE is fixed in
+    cve_products=$(jq -c --argjson ids "$(echo "$entry" | jq -c '.product_status.fixed')" \
+      'map(select(.id as $i | $ids | index($i)))' <<< "$PRODUCTS_JSON")
     build_csaf_doc \
       "VEX: ${cve} fixed in ${PRODUCT_NAME} (Nordix fork)" \
       "nordix-${PRODUCT_NAME}-${cve}-${TODAY}" \
-      "$vuln_json" > "$OUTPUT_DIR/${cve}.csaf.json"
-  done < "$CVE_ENTRIES_FILE"
+      "$vuln_json" "$cve_products" > "$OUTPUT_DIR/${cve}.csaf.json"
+  done < "$ASSIGNED_FILE"
 fi
 
 # ─── Summary ───────────────────────────────────────────────────────────────

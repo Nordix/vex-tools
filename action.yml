@@ -19,7 +19,11 @@ inputs:
     required: false
     default: ''
   product-path:
-    description: Directories of the shipped modules, whitespace separated (e.g. 'hazelcast hazelcast-spring'). Needed for multi-module Maven/Gradle builds.
+    description: Shipped module directories applied to every CVE, whitespace separated (e.g. 'hazelcast hazelcast-spring'). Overrides per-CVE detection from fix commits.
+    required: false
+    default: ''
+  fallback-path:
+    description: Module directories for CVEs whose fix commits don't identify a module (e.g. a dependency bump in a parent pom), whitespace separated.
     required: false
     default: ''
   ecosystem:
@@ -63,6 +67,7 @@ runs:
         UPSTREAM_URL: ${{ inputs.upstream-url }}
         PRODUCT_PURL: ${{ inputs.product-purl }}
         PRODUCT_PATH: ${{ inputs.product-path }}
+        FALLBACK_PATH: ${{ inputs.fallback-path }}
         ECOSYSTEM: ${{ inputs.ecosystem }}
         REPO_PATH: ${{ inputs.repo-path }}
         OUTPUT_DIR: ${{ inputs.output-dir }}
@@ -82,6 +87,8 @@ runs:
         read -r -d '' -a paths <<< "$PRODUCT_PATH" || true
         for p in ${purls[@]+"${purls[@]}"}; do args+=(--product-purl "$p"); done
         for p in ${paths[@]+"${paths[@]}"}; do args+=(--product-path "$p"); done
+        read -r -d '' -a fallbacks <<< "$FALLBACK_PATH" || true
+        for p in ${fallbacks[@]+"${fallbacks[@]}"}; do args+=(--fallback-path "$p"); done
         if [ -n "$ECOSYSTEM" ];     then args+=(--ecosystem "$ECOSYSTEM"); fi
         args+=(--output-dir "$OUTPUT_DIR")
         if [ -n "$RELEASE_TAG" ];   then args+=(--release-tag "$RELEASE_TAG"); fi
