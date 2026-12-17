@@ -56,7 +56,7 @@ Options:
 
 A scanner only applies a VEX statement when the product purl in it matches the purl the scanner reports for the package it found: same type, namespace, name and version. Grype compares the whole purl string. If they differ, the statement is silently ignored and the CVE stays reported. So the purl has to be the one the artifact is published under, not the git repo name.
 
-The script reads it from the build files at the release tag:
+The script reads it from the build files at the release tag (the logic is in `purl.sh`):
 
 | Build file | Purl |
 |---|---|
@@ -120,6 +120,8 @@ If no CVE references are found, no VEX file is written.
 ## GitHub Actions
 
 This repository is also a composite GitHub Action. It runs the `git-csaf-vex-gen-ci.sh` bundled in this repository, at the version you reference, so a repository that uses the action doesn't need its own copy of the script.
+
+The script sources `purl.sh` (the product purl resolution) from its own directory. If you copy the script somewhere else, copy `purl.sh` with it.
 
   ```yaml
   permissions:
