@@ -6,7 +6,7 @@ It only emits the `fixed` status. It does not produce `not_affected`, `affected`
 
 ## Requirements
 
-- `bash` 4 or later, `git`, `jq`, `gh` (GitHub CLI) and `date` (coreutils)
+- `bash` 4 or later, `git`, `jq`, `gh` (GitHub CLI), `awk`, `sed` and `date` (coreutils)
 - `gh` authenticated: set `GH_TOKEN`, or run `gh auth login`
 
 ## Prerequisites
@@ -37,7 +37,12 @@ Run it against a clone of the fork, with all history and tags. The scan stops at
 ```
 Usage: ./git-csaf-vex-gen-ci.sh [repo-path] [product-purl] [OPTIONS]
   repo-path       path to the git repo (default: .)
-  product-purl    PURL for the product (default: pkg:generic/<repo-name>@<release-tag>)
+  product-purl    PURL for the product (same as --product-purl)
+
+Product options (default: detect one product from the repo root):
+  --product-path DIR    directory of a shipped module, relative to the repo root; repeatable
+  --product-purl PURL   explicit product purl, skips detection; repeatable
+  --ecosystem NAME      maven, gradle, golang, npm, pypi, cargo or generic (default: auto-detect)
 
 Options:
   --release-tag TAG     the fork release tag; the base tag is derived from it
@@ -46,6 +51,42 @@ Options:
   --upstream-url URL    upstream repo URL for fetching the base tag
   --per-cve             also write one VEX file per CVE
 ```
+
+## Product purls
+
+A scanner only applies a VEX statement when the product purl in it matches the purl the scanner reports for the package it found: same type, namespace, name and version. Grype compares the whole purl string. If they differ, the statement is silently ignored and the CVE stays reported. So the purl has to be the one the artifact is published under, not the git repo name.
+
+The script reads it from the build files at the release tag:
+
+| Build file | Purl |
+|---|---|
+| `pom.xml` | `pkg:maven/<groupId>/<artifactId>@<version>` |
+| `build.gradle[.kts]`, `settings.gradle[.kts]` | `pkg:maven/<group>/<project name>@<version>` |
+| `go.mod` | `pkg:golang/<module path>@v<tag version>` |
+| `package.json` | `pkg:npm/<name>@<version>` |
+| `pyproject.toml`, `setup.cfg`, `setup.py` | `pkg:pypi/<normalised name>@<version>` |
+| `Cargo.toml` | `pkg:cargo/<name>@<version>` |
+| none of the above | `pkg:generic/<repo name>@<release tag>`, with a warning. Scanners rarely report generic purls, so pass `--product-purl`. |
+
+- The version comes from the build file. If it is missing, a `-SNAPSHOT`, or dynamic (`${...}`, `attr:`), the release tag version is used instead (`v5.3.39-est-1` gives `5.3.39-est-1`). Go module versions always come from the tag.
+- Multi-module builds: a root `pom.xml` with `<packaging>pom</packaging>`, or a Gradle build that `include`s subprojects, is never what a scanner reports, so the script stops and asks for `--product-path`. List every module that ships, or at least every module a fix touched. Every product is marked `fixed` for every CVE found, so only list modules that contain the fixes.
+- Go module paths are emitted as written, plus a lowercased copy if they differ (Trivy lowercases, Grype does not).
+- Use `--product-purl` for anything detection gets wrong, such as shaded or renamed artifacts, container images (`pkg:oci/...`), or builds the script can't read.
+
+```bash
+# Maven multi-module: the core jar and the Spring integration
+./git-csaf-vex-gen-ci.sh . --release-tag v5.2.5-est-1 \
+  --product-path hazelcast --product-path hazelcast-spring
+
+# Gradle multi-project
+./git-csaf-vex-gen-ci.sh . --release-tag v5.3.39-est-1 \
+  --product-path spring-core --product-path spring-web
+
+# Go: the root module is detected from go.mod
+./git-csaf-vex-gen-ci.sh . --release-tag v1.7.3-est-1
+```
+
+Check the result before publishing. Scan something that depends on the release with and without the VEX (`trivy ... --vex combined.csaf.json --show-suppressed`), and confirm the CVEs move to suppressed.
 
 The run prints each CVE it finds together with where it came from (a commit, a PR number or a release tag), and a total. Compare that against what you expect for the release before publishing the VEX.
 
@@ -72,7 +113,7 @@ Files are written to the output directory (default `vex-output/`):
 - `combined.csaf.json`: one CSAF 2.0 VEX document listing every CVE as `fixed` in the release
 - `CVE-YYYY-NNNN.csaf.json`: one document per CVE (only with `--per-cve`)
 
-Each vulnerability entry has a description note pointing at the commit, PR or release that referenced the CVE, and a `vendor_fix` remediation. The tracking ID is `nordix-<product>-vex-<date>`. The publisher is `EST` (`https://github.com/Nordix`) and the TLP label is `WHITE`.
+The product tree has one product per purl (`CSAFPID-0001`, `CSAFPID-0002`, ...). Each vulnerability entry lists all of them as `fixed`, and has a description note pointing at the commit, PR or release that referenced the CVE, and a `vendor_fix` remediation. The tracking ID is `nordix-<product>-vex-<date>`. The publisher is `EST` (`https://github.com/Nordix`) and the TLP label is `WHITE`.
 
 If no CVE references are found, no VEX file is written.
 
@@ -110,7 +151,9 @@ Pin to a release tag, or to a full commit SHA for the strictest pinning. Avoid `
 | `release-tag`     | latest `-est-<number>` tag | Fork release tag. Also the upper bound of the scan. |
 | `since-ref`     | | Tag or commit to scan from. Overrides the derived base tag. |
 | `upstream-url`     | | Upstream repo URL for fetching the base tag. |
-| `product-purl`     | | PURL for the product. |
+| `product-purl`     | | Product purl(s), whitespace separated. Skips detection. |
+| `product-path`     | | Shipped module directories, whitespace separated (e.g. `hazelcast hazelcast-spring`). Needed for multi-module builds. |
+| `ecosystem`     | auto-detect | `maven`, `gradle`, `golang`, `npm`, `pypi`, `cargo` or `generic`. |
 | `repo-path`     | `.` | Folder of the repository to scan. |
 | `output-dir`     | `vex-output` | Where to write the VEX files. |
 | `per-cve`     | `false` | `'true'` also writes one file per CVE. |

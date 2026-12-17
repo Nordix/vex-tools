@@ -15,7 +15,15 @@ inputs:
     required: false
     default: ''
   product-purl:
-    description: PURL for the product (auto-detected if empty)
+    description: PURL(s) for the product, whitespace separated (auto-detected from the build files if empty)
+    required: false
+    default: ''
+  product-path:
+    description: Directories of the shipped modules, whitespace separated (e.g. 'hazelcast hazelcast-spring'). Needed for multi-module Maven/Gradle builds.
+    required: false
+    default: ''
+  ecosystem:
+    description: Build system to read instead of auto-detecting (maven, gradle, golang, npm, pypi, cargo, generic)
     required: false
     default: ''
   repo-path:
@@ -54,6 +62,8 @@ runs:
         SINCE_REF: ${{ inputs.since-ref }}
         UPSTREAM_URL: ${{ inputs.upstream-url }}
         PRODUCT_PURL: ${{ inputs.product-purl }}
+        PRODUCT_PATH: ${{ inputs.product-path }}
+        ECOSYSTEM: ${{ inputs.ecosystem }}
         REPO_PATH: ${{ inputs.repo-path }}
         OUTPUT_DIR: ${{ inputs.output-dir }}
         PER_CVE: ${{ inputs.per-cve }}
@@ -67,7 +77,12 @@ runs:
 
         # Inputs arrive via env, never interpolated into this script text.
         args=("$REPO_PATH")
-        if [ -n "$PRODUCT_PURL" ];  then args+=("$PRODUCT_PURL"); fi
+        # Whitespace/newline separated lists; read -a avoids glob expansion of purl "?" qualifiers.
+        read -r -d '' -a purls <<< "$PRODUCT_PURL" || true
+        read -r -d '' -a paths <<< "$PRODUCT_PATH" || true
+        for p in ${purls[@]+"${purls[@]}"}; do args+=(--product-purl "$p"); done
+        for p in ${paths[@]+"${paths[@]}"}; do args+=(--product-path "$p"); done
+        if [ -n "$ECOSYSTEM" ];     then args+=(--ecosystem "$ECOSYSTEM"); fi
         args+=(--output-dir "$OUTPUT_DIR")
         if [ -n "$RELEASE_TAG" ];   then args+=(--release-tag "$RELEASE_TAG"); fi
         if [ -n "$SINCE_REF" ];     then args+=(--since-ref "$SINCE_REF"); fi
