@@ -445,6 +445,8 @@ commit_files() {
 # that declare them.
 
 declare -A POM_DIRECT=()   # pom path -> its direct <dependency> entries at TREE_REF
+declare -A POM_PARENT=()   # pom path -> pom path of its Maven <parent> in this repo
+POM_GRAPH_BUILT=""
 PROPAGATED_DIRS=()         # result of propagate_pom_change
 PROPAGATE_NOTE=""          # what propagate_pom_change found changed
 
@@ -541,6 +543,61 @@ changed_pom_coords() {
     }' <<< "$entries" | sort -u
 }
 
+# Prints the <parent> groupId, artifactId and relativePath (tab separated) of
+# the pom on stdin; empty fields if it has no parent.
+pom_parent() {
+  awk '
+    /<parent>/ { p = 1 }
+    p {
+      if (match($0, /<groupId>[^<]*/)) g = substr($0, RSTART + 9, RLENGTH - 9)
+      if (match($0, /<artifactId>[^<]*/)) a = substr($0, RSTART + 12, RLENGTH - 12)
+      if (match($0, /<relativePath>[^<]*/)) r = substr($0, RSTART + 14, RLENGTH - 14)
+      if (match($0, /<relativePath *\/>/)) r = "-"
+    }
+    /<\/parent>/ { exit }
+    END { printf "%s\t%s\t%s\n", g, a, r }'
+}
+
+# Builds POM_PARENT: for every module pom, the pom of its Maven <parent>, found
+# by groupId:artifactId among the repo's poms, else by <relativePath> (default
+# ../pom.xml). Parents outside the repo (e.g. org.apache:apache) are left out.
+# Inheritance follows <parent>, not directories: Camel's modules inherit from
+# parent/pom.xml, a sibling directory.
+build_pom_graph() {
+  [ -z "$POM_GRAPH_BUILT" ] || return 0
+  POM_GRAPH_BUILT=1
+  local m pom dir g a v pk pg pa rp target
+  local -A by_coords=() parent_of=()
+  for m in . "${!MODULE_DIRS[@]}"; do
+    pom="pom.xml"; [ "$m" = . ] || pom="$m/pom.xml"
+    git_has "$pom" || continue
+    IFS=$'\t' read -r g a v pk < <(git_file "$pom" | pom_coords)
+    [ -z "$g" ] || [ -z "$a" ] || by_coords["$g:$a"]="$pom"
+    parent_of[$pom]=$(git_file "$pom" | pom_parent)
+  done
+  for pom in "${!parent_of[@]}"; do
+    IFS=$'\t' read -r pg pa rp <<< "${parent_of[$pom]}"
+    [ -n "$pa" ] || continue
+    target="${by_coords["$pg:$pa"]:-}"
+    if [ -z "$target" ] && [ "$rp" != "-" ]; then
+      dir="."; [[ "$pom" != */* ]] || dir="${pom%/*}"
+      rp="${rp:-../pom.xml}"; [[ "$rp" == *.xml ]] || rp="${rp%/}/pom.xml"
+      target=$(realpath -m --relative-to=/r "/r/$dir/$rp" 2>/dev/null || true)
+      git_has "$target" || target=""
+    fi
+    [ -z "$target" ] || [ "$target" = "$pom" ] || POM_PARENT[$pom]="$target"
+  done
+}
+
+# Prints pom $1 and its Maven parent poms in this repo, nearest first
+pom_chain() {
+  local pom="$1" i=0
+  while [ -n "$pom" ] && [ "$i" -lt 20 ]; do
+    echo "$pom"
+    pom="${POM_PARENT[$pom]:-}"; i=$((i + 1))
+  done
+}
+
 # Caches the direct <dependency> entries of pom $1 at TREE_REF in POM_DIRECT
 load_pom_direct() {
   [ -z "${POM_DIRECT[$1]+x}" ] || return 0
@@ -550,7 +607,8 @@ load_pom_direct() {
 # True if the dependency entries on stdin use one of the coordinates in $1
 # (changed_pom_coords output): a matching dependency without its own version
 # (so the parent's managed version applies), or any dependency whose version
-# uses a changed property.
+# uses a changed property. Test-scoped dependencies don't ship, so they don't
+# count.
 deps_use_coords() {
   COORDS="$1" awk -F'\t' '
     BEGIN {
@@ -561,7 +619,7 @@ deps_use_coords() {
         else if (c[1] == "dep") { grp[++m] = c[2]; art[m] = c[3] }
       }
     }
-    $1 == "D" {
+    $1 == "D" && $9 != "test" {
       for (p in prop) if (index($7, "${" p "}")) { used = 1; exit }
       if ($7 != "") next
       for (i = 1; i <= m; i++)
@@ -571,32 +629,30 @@ deps_use_coords() {
     END { exit !used }'
 }
 
-# Propagates commit $1's change to parent pom $2 to the jar modules below it
-# that use what changed. Dependencies a module inherits from the <dependencies>
-# of its parent poms count as its own. Sets PROPAGATED_DIRS and PROPAGATE_NOTE;
-# fails if nothing could be propagated (e.g. a plugin or build config change).
+# Propagates commit $1's change to parent pom $2 to the jar modules that
+# inherit from it (through <parent>) and use what changed. Dependencies a
+# module inherits from the <dependencies> of its parent poms count as its own.
+# Sets PROPAGATED_DIRS and PROPAGATE_NOTE; fails if nothing could be propagated
+# (e.g. a plugin or build config change, or a BOM pom no module inherits from).
 propagate_pom_change() {
-  local sha="$1" file="$2" agg coords m d pom deps
+  local sha="$1" file="$2" coords m chain pom deps
   PROPAGATED_DIRS=(); PROPAGATE_NOTE=""
-  agg=$(module_dir_for "$file")
   coords=$(changed_pom_coords "$sha" "$file")
   if [ -z "$coords" ]; then PROPAGATE_NOTE="no dependency or property change"; return 1; fi
   PROPAGATE_NOTE=$(awk -F'\t' '$1 == "dep" { printf "%s%s:%s", sep, $2, $3; sep = ", " }' <<< "$coords")
   [ -n "$PROPAGATE_NOTE" ] \
     || PROPAGATE_NOTE=$(awk -F'\t' '$1 == "prop" { printf "%s${%s}", sep, $2; sep = ", " }' <<< "$coords")
+  build_pom_graph
 
   for m in "${!MODULE_DIRS[@]}"; do
-    [ "$agg" = . ] || [[ "$m" == "$agg"/* ]] || continue
     git_has "$m/pom.xml" || continue
     module_is_aggregator "$m" && continue
-    # The module's own pom, then each parent pom up to the repo root
-    deps=""; d="$m"
-    while :; do
-      pom="pom.xml"; [ "$d" = . ] || pom="$d/pom.xml"
-      if git_has "$pom"; then load_pom_direct "$pom"; deps+="${POM_DIRECT[$pom]}"$'\n'; fi
-      [ "$d" != . ] || break
-      d=$(module_dir_for "$d")
-    done
+    chain=$(pom_chain "$m/pom.xml")
+    grep -qxF "$file" <<< "$chain" || continue
+    deps=""
+    while IFS= read -r pom; do
+      load_pom_direct "$pom"; deps+="${POM_DIRECT[$pom]}"$'\n'
+    done <<< "$chain"
     if deps_use_coords "$coords" <<< "$deps"; then PROPAGATED_DIRS+=("$m"); fi
   done
 
