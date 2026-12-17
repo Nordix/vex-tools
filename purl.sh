@@ -451,7 +451,7 @@ PROPAGATED_DIRS=()         # result of propagate_pom_change
 PROPAGATE_NOTE=""          # what propagate_pom_change found changed
 
 # Line-based scan of the pom on stdin. Prints tab-separated records:
-#   D <start> <end> <managed|direct> <groupId> <artifactId> <version> <type> <scope>
+#   D <start> <end> <managed|direct> <groupId> <artifactId> <version> <type> <scope> <optional>
 #       one per <dependency> (plugin dependencies are skipped)
 #   P <line> <name> <value>
 #       one per property in a <properties> block
@@ -474,7 +474,7 @@ pom_entries() {
       name = substr($0, RSTART + 1, RLENGTH - 2)
       if (name != "properties") print "P\t" NR "\t" name "\t" val(name)
     }
-    if (!plug && $0 ~ /<dependency>/) { dep = 1; start = NR; g = a = v = t = s = ""; excl = 0 }
+    if (!plug && $0 ~ /<dependency>/) { dep = 1; start = NR; g = a = v = t = s = o = ""; excl = 0 }
     if (dep) {
       if ($0 ~ /<exclusions>/) excl = 1
       if (!excl) {
@@ -483,10 +483,11 @@ pom_entries() {
         if ((x = val("version")) != "") v = x
         if ((x = val("type")) != "") t = x
         if ((x = val("scope")) != "") s = x
+        if ((x = val("optional")) != "") o = x
       }
       if ($0 ~ /<\/exclusions>/) excl = 0
       if ($0 ~ /<\/dependency>/) {
-        print "D\t" start "\t" NR "\t" (dm ? "managed" : "direct") "\t" g "\t" a "\t" v "\t" t "\t" s
+        print "D\t" start "\t" NR "\t" (dm ? "managed" : "direct") "\t" g "\t" a "\t" v "\t" t "\t" s "\t" o
         dep = 0
       }
     }
@@ -660,13 +661,94 @@ propagate_pom_change() {
   mapfile -t PROPAGATED_DIRS < <(printf '%s\n' "${PROPAGATED_DIRS[@]}" | sort)
 }
 
+# ─── In-repo module dependencies ───────────────────────────────────────────
+# A jar module with no code of its own (no src/main) only re-exports the modules
+# it depends on. Camel's camel-core, for example, is an empty jar that pulls in
+# camel-support, camel-base and the core components, and it is the artifact
+# advisories name. A fix in camel-support therefore also ships in camel-core.
+# A module with its own code is not added: the fixed module is still reported
+# as a package of its own, so the VEX entry for it covers that module's users.
+
+# Module directories that are test suites, never shipped (tests/, it/,
+# *-test(s), *-it, *-itest(s))
+readonly TEST_MODULE_RE='(^|/)([^/]*-)?(tests?|its?|itests?)(/|$)'
+
+declare -A MAVEN_DEPENDENTS=()   # pom path -> poms that depend on it (compile/runtime), newline separated
+MAVEN_DEPS_BUILT=""
+ADDED_DIRS=()                    # result of add_reexporting_modules
+ADDED_NOTE=""
+
+# True if module directory $1 has no main sources or resources of its own
+module_has_no_code() {
+  [ -z "$(git ls-tree --name-only "${TREE_REF}:$1/src/main" 2>/dev/null)" ]
+}
+
+# Builds MAVEN_DEPENDENTS from the direct compile/runtime <dependency> entries
+# of every module pom (test, provided and optional dependencies don't ship).
+build_maven_dependents() {
+  [ -z "$MAVEN_DEPS_BUILT" ] || return 0
+  MAVEN_DEPS_BUILT=1
+  local m pom g a v pk dg da target
+  local -A by_coords=()
+  for m in "${!MODULE_DIRS[@]}"; do
+    pom="$m/pom.xml"
+    git_has "$pom" || continue
+    IFS=$'\t' read -r g a v pk < <(git_file "$pom" | pom_coords)
+    [ -z "$g" ] || [ -z "$a" ] || by_coords["$g:$a"]="$pom"
+  done
+  for m in "${!MODULE_DIRS[@]}"; do
+    pom="$m/pom.xml"
+    git_has "$pom" || continue
+    load_pom_direct "$pom"
+    while IFS=$'\t' read -r dg da; do
+      target="${by_coords["$dg:$da"]:-}"
+      [ -n "$target" ] && [ "$target" != "$pom" ] || continue
+      MAVEN_DEPENDENTS[$target]+="$pom"$'\n'
+    done < <(awk -F'\t' '$1 == "D" && ($9 == "" || $9 == "compile" || $9 == "runtime") && $10 != "true" { print $5 "\t" $6 }' \
+               <<< "${POM_DIRECT[$pom]}")
+  done
+}
+
+# Adds to MAPPED_DIRS every jar module with no code of its own whose in-repo
+# compile/runtime dependencies include a mapped module, directly or through
+# other modules (camel-core -> camel-core-engine -> camel-support). Only the
+# empty modules are added; modules with code along the way are only walked
+# through. Test modules (by path: tests/, *-test, *-it, ...) are skipped, as
+# they look the same (no src/main) but are never shipped. Sets ADDED_DIRS and
+# ADDED_NOTE. Maven only; other build systems are left as they are.
+add_reexporting_modules() {
+  local dir dep d queue=()
+  local -A seen=()
+  ADDED_DIRS=(); ADDED_NOTE=""
+  for dir in "${MAPPED_DIRS[@]}"; do seen[$dir]=1; git_has "$dir/pom.xml" && queue+=("$dir"); done
+  [ "${#queue[@]}" -gt 0 ] || return 0
+  build_maven_dependents
+
+  while [ "${#queue[@]}" -gt 0 ]; do
+    dir="${queue[0]}"; queue=("${queue[@]:1}")
+    while IFS= read -r dep; do
+      [ -n "$dep" ] || continue
+      d="${dep%/pom.xml}"
+      [ -z "${seen[$d]:-}" ] || continue
+      seen[$d]=1
+      queue+=("$d")
+      [[ "$d" =~ $TEST_MODULE_RE ]] && continue
+      module_is_aggregator "$d" && continue
+      module_has_no_code "$d" || continue
+      ADDED_DIRS+=("$d"); MAPPED_DIRS+=("$d")
+    done <<< "${MAVEN_DEPENDENTS[$dir/pom.xml]:-}"
+  done
+  [ "${#ADDED_DIRS[@]}" -eq 0 ] || ADDED_NOTE="re-exported by ${ADDED_DIRS[*]}"
+}
+
 # ─── Mapping ───────────────────────────────────────────────────────────────
 
 # Maps the files changed by commits "$@" to the modules that ship them.
 # Sets MAPPED_DIRS (empty if no module could be identified) and MAP_NOTE (how,
 # or why not). Test, doc and CI files are ignored. A pom change in an
 # aggregator is propagated to the child modules that use the changed
-# dependency; other build-wide changes don't identify a module.
+# dependency; other build-wide changes don't identify a module. Jar modules
+# with no code of their own that depend on a mapped module are added too.
 map_commits_to_modules() {
   local sha f dir files build_wide="" via=""
   local -A seen=() noted=()
@@ -700,7 +782,9 @@ map_commits_to_modules() {
   done
 
   if [ "${#MAPPED_DIRS[@]}" -gt 0 ]; then
+    add_reexporting_modules
     MAP_NOTE="$via"
+    [ -z "$ADDED_NOTE" ] || MAP_NOTE="${MAP_NOTE:+$MAP_NOTE; }$ADDED_NOTE"
   elif [ "$#" -eq 0 ]; then MAP_NOTE="no fix commit (only mentioned in release notes)"
   elif [ -n "$build_wide" ]; then MAP_NOTE="only build-wide changes: $build_wide"
   else MAP_NOTE="fix commits change no shipped files"

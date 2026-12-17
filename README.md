@@ -88,7 +88,11 @@ Multi-module repos ship several artifacts, and a fix usually lands in only some 
 
    For example, Hazelcast's Jackson bump changes `<jackson.version>`, which versions the `jackson-bom` import. So the CVEs go to the 11 jar modules that ship a `com.fasterxml.jackson.*` dependency, and not to the other 20 or so.
 
-Only direct dependencies declared in the poms are considered; a module that only gets a library transitively (Camel's `camel-spring-xml` gets Spring through `camel-spring`) is not marked. Plugin and build-config changes, and poms no module inherits from (such as a published BOM), are not propagated.
+6. Maven jar modules with no code of their own (no `src/main`) that depend on a mapped module are added too. They only re-export other modules, and they are often the artifact an advisory names. Camel's `camel-core`, for example, is an empty jar that pulls in `camel-support` and `camel-base` through `camel-core-engine`, so a fix in `camel-support` is also marked fixed in `camel-core`. In-repo compile and runtime dependencies are followed through any number of modules, but only the empty ones are added. Test modules (paths like `tests/`, `*-test`, `*-it`) are skipped.
+
+Modules with their own code that depend on a fixed module are not added: the fixed module is still reported as a separate package, so its VEX entry covers them.
+
+For library bumps, only direct dependencies declared in the poms are considered. A module that gets the library transitively through a third-party dependency is not marked; for example, Camel's `camel-spring-batch` gets Spring through `spring-batch-core`. Plugin and build-config changes, and poms no module inherits from (such as a published BOM), are not propagated.
 
 A CVE ends up with no module when its fix only touches build-wide files that can't be propagated (for example a plugin version, a Gradle file, or a dependency no module declares), or when it is only named in release notes. Those CVEs get the `--fallback-path` modules, or the repo root if the root is itself a shipped module (a single-module project). Otherwise the run fails and lists the CVEs, rather than guess.
 
